@@ -1,0 +1,116 @@
+{
+  "id": "xbloom-grinder.reaplugin",
+  "author": "tadelv",
+  "name": "xBloom Studio Grinder",
+  "description": "BLE grinder driver for the xBloom Studio: grind size, RPM, start/stop. 1.2.0 is an unofficial test build of start/stop.",
+  "version": "1.2.0",
+  "apiVersion": 1,
+  "permissions": [
+    "transport.ble",
+    "log",
+    "api",
+    "pluginStorage",
+    "emit"
+  ],
+  "drivers": [
+    {
+      "id": "xbloom",
+      "type": "grinder",
+      "capabilities": [
+        "startStop",
+        "grindSetting",
+        "rpmControl"
+      ],
+      "controls": {
+        "grindSetting": {
+          "kind": "numeric",
+          "min": 1,
+          "max": 80,
+          "step": 1
+        },
+        "rpmControl": {
+          "kind": "numeric",
+          "min": 60,
+          "max": 120,
+          "step": 10
+        }
+      },
+      "surfaces": [
+        {
+          "id": "settings",
+          "role": "settings",
+          "endpoint": "device-settings",
+          "label": "Defaults"
+        }
+      ],
+      "ble": {
+        "match": {
+          "name": {
+            "prefix": "XBLOOM"
+          }
+        }
+      }
+    }
+  ],
+  "settings": {
+    "MockGrinder": {
+      "type": "boolean",
+      "label": "Mock grinder",
+      "description": "Simulate a connected xBloom grinder without hardware. For development: the dashboard surfaces and the control overlay work, but Decaid's own grinder device stays disconnected.",
+      "default": false,
+      "secure": false
+    }
+  },
+  "api": [
+    {
+      "id": "device-settings",
+      "type": "http",
+      "data": {}
+    },
+    {
+      "id": "skin",
+      "type": "http",
+      "data": {}
+    },
+    {
+      "id": "state",
+      "type": "http",
+      "data": {}
+    },
+    {
+      "id": "ui",
+      "type": "http",
+      "data": {}
+    },
+    {
+      "id": "rpm",
+      "type": "http",
+      "data": {}
+    },
+    {
+      "id": "set-grind",
+      "type": "http",
+      "data": {}
+    },
+    {
+      "id": "start",
+      "type": "http",
+      "data": {}
+    },
+    {
+      "id": "stop",
+      "type": "http",
+      "data": {}
+    },
+    {
+      "id": "mock",
+      "type": "http",
+      "data": {}
+    },
+    {
+      "id": "changed",
+      "type": "websocket",
+      "data": {}
+    }
+  ]
+}
