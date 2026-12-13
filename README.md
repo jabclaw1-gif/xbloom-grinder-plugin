@@ -51,19 +51,22 @@ hardware, for working on skins and dashboards.
 ## Releasing a new version
 
 1. Change `version` in `xbloom-grinder.reaplugin/manifest.json`, for example
-   to `1.2.1`.
-2. Commit, then tag and push with the same version:
+   to `1.2.1`, and commit it to `main`.
+2. Publish the release, either way:
+   - **On GitHub:** open **Actions → Release → Run workflow** and run it on
+     `main`. It creates the tag `v1.2.1` from the manifest version.
+   - **From a computer:** push a tag that matches the manifest version:
 
-   ```bash
-   git tag v1.2.1
-   git push origin main v1.2.1
-   ```
+     ```bash
+     git tag v1.2.1
+     git push origin v1.2.1
+     ```
 
-The release workflow checks that the tag matches the manifest version, zips
-the plugin folder as `xbloom-grinder.reaplugin-1.2.1.zip`, and publishes it
-as the release's only `.zip`, which is what Decaid's installer requires.
-Tablets that installed from this repository pick up the update on their next
-update check.
+The release workflow validates the plugin, refuses a tag that doesn't match
+the manifest version or a release that already exists, zips the plugin folder
+as `xbloom-grinder.reaplugin-1.2.1.zip`, and publishes it as the release's only
+`.zip`, which is what Decaid's installer requires. Tablets that installed from
+this repository pick up the update on their next update check.
 
 ## Licence
 
