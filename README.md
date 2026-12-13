@@ -4,10 +4,13 @@ A [Decaid](https://github.com/decentespresso/decaid) plugin that drives an
 xBloom Studio grinder over Bluetooth: grind size (1 to 80), RPM (60 to 120,
 in steps of 10), and start/stop.
 
-> **Unofficial test build.** The plugin was written by
-> [tadelv](https://github.com/tadelv). Version 1.2.x is an unofficial test
-> build of start/stop. Use it at your own risk, and stay near the grinder
-> while testing.
+> **Unofficial test build.** This is a copy of
+> [tadelv/decaid-xbloom-grinder](https://github.com/tadelv/decaid-xbloom-grinder),
+> the original plugin by [tadelv](https://github.com/tadelv). Version 1.2.x
+> is an unofficial test build of start/stop, which the original's releases
+> do not include yet. Use it at your own risk, and stay near the grinder
+> while testing. For the supported plugin, install from the original
+> repository.
 
 ## Install on a tablet
 
@@ -70,5 +73,14 @@ this repository pick up the update on their next update check.
 
 ## Licence
 
-No licence has been chosen yet. Until the author picks one, all rights are
-reserved by the author.
+**GPL-3.0**, the same as the original plugin,
+[tadelv/decaid-xbloom-grinder](https://github.com/tadelv/decaid-xbloom-grinder).
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version. It is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+PARTICULAR PURPOSE. The full text is in [LICENSE](LICENSE).
+
+Changes from the original: this build adds start/stop (1.2.0) and removes the
+Apply button from the control page (1.2.1).
