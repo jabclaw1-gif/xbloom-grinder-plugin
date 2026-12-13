@@ -186,9 +186,12 @@ function createPlugin(host) {
   // The single in-memory view of the bound grinder the `skin` answer reads:
   // connected, phase, grind, rpm. The driver callbacks below keep it current,
   // and it never needs the grinder to be connected, so `skin` cannot block.
+  // `finished` is why the last run ended, until the next one starts: "done"
+  // (the grinder ran out of beans and stopped itself) or "stopped".
   const live = {
     connected: false,
     phase: "idle",
+    finished: null,
     grind: DEFAULT_GRIND,
     rpm: DEFAULT_RPM
   };
@@ -448,13 +451,17 @@ function createPlugin(host) {
       "if(!body){view=null;paint();return;}" +
       "view=body;$('grind').value=body.setting;$('rpm').value=body.rpm;paint();" +
       "}).catch(function(){view=null;paint();});}" +
-      // While the grinder runs, re-read the state so the page shows it stop.
-      // Only the status line is repainted: the inputs are left alone.
+      // While the grinder runs, re-read the state so the page shows it stop,
+      // and says how the run ended. Only the status line and the note are
+      // repainted: the inputs are left alone.
       "function watch(){if(watching)return;watching=true;(function tick(){" +
       "fetch('state').then(function(response){return response.ok?response.json():null;})" +
       ".then(function(body){if(body){view=body;paint();}" +
       "if(body&&body.connected&&body.state!=='idle'){setTimeout(tick,1000);}" +
-      "else{watching=false;}}).catch(function(){watching=false;});})();}" +
+      "else{watching=false;" +
+      "if(body&&body.finished==='done')note('Grinding done \u00b7 hopper empty');" +
+      "else if(body&&body.finished==='stopped')note('Stopped');}" +
+      "}).catch(function(){watching=false;});})();}" +
       // Start sends the values on the page with the request, so what is shown
       // is what is ground. The answer arrives once the grinder has moved, which
       // takes a few seconds.
@@ -535,6 +542,7 @@ function createPlugin(host) {
     return {
       connected: live.connected,
       state: live.phase,
+      finished: live.finished,
       setting: String(live.grind),
       rpm: live.rpm,
       mock: mockOn
@@ -1015,10 +1023,13 @@ function createPlugin(host) {
           // reject it, so fall back to `idle` once and remember.
           let busySupported = null;
 
-          function setPhase(state, phase) {
+          function setPhase(state, phase, finished) {
             if (state.phase === phase) return;
             state.phase = phase;
-            updateLive({ phase: phase });
+            updateLive({
+              phase: phase,
+              finished: phase === "idle" ? (finished || "stopped") : null
+            });
             const attempt = phase === "busy" && busySupported === false ? "idle" : phase;
             // Notification-driven publish; a stale session here must not kill
             // the subscription, so swallow it.
@@ -1065,7 +1076,8 @@ function createPlugin(host) {
             }
             if (cmd === CMD_NO_BEANS) {
               log("no beans detected — grinder stopped itself");
-              setPhase(state, "idle");
+              setPhase(state, "idle", "done");
+              updateLive({ finished: "done" });
               return;
             }
             if (CMD_STOPPED.indexOf(cmd) >= 0) {
@@ -1220,6 +1232,7 @@ function createPlugin(host) {
               updateLive({
                 connected: true,
                 phase: state.phase,
+                finished: null,
                 grind: lastGrind,
                 rpm: lastRpm
               });

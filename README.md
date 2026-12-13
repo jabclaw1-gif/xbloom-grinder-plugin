@@ -82,5 +82,7 @@ version. It is distributed in the hope that it will be useful, but WITHOUT ANY
 WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
 PARTICULAR PURPOSE. The full text is in [LICENSE](LICENSE).
 
-Changes from the original: this build adds start/stop (1.2.0) and removes the
-Apply button from the control page (1.2.1).
+Changes from the original: this build adds start/stop (1.2.0), removes the
+Apply button from the control page (1.2.1), and says on the control page how a
+run ended, "Grinding done" when the grinder runs out of beans or "Stopped"
+(1.2.2).
