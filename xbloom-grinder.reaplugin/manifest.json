@@ -2,8 +2,8 @@
   "id": "xbloom-grinder.reaplugin",
   "author": "tadelv",
   "name": "xBloom Studio Grinder",
-  "description": "BLE grinder driver for the xBloom Studio: grind size, RPM, start/stop. 1.2.0 is an unofficial test build of start/stop.",
-  "version": "1.2.0",
+  "description": "BLE grinder driver for the xBloom Studio: grind size, RPM, start/stop. 1.2.x is an unofficial test build of start/stop.",
+  "version": "1.2.1",
   "apiVersion": 1,
   "permissions": [
     "transport.ble",

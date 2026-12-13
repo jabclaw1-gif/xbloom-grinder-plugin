@@ -414,7 +414,6 @@ function createPlugin(host) {
       "<input id=\"grind\" type=\"number\" min=\"" + GRIND_MIN + "\" max=\"" + GRIND_MAX + "\" step=\"1\">" +
       "<label for=\"rpm\">RPM (" + RPM_MIN + "\u2013" + RPM_MAX + ")</label>" +
       "<input id=\"rpm\" type=\"number\" min=\"" + RPM_MIN + "\" max=\"" + RPM_MAX + "\" step=\"10\">" +
-      "<div class=\"row\"><button id=\"apply\">Apply</button></div>" +
       "<div class=\"row\"><button id=\"start\">Start grinding</button>" +
       "<button id=\"stop\" class=\"ghost\">Stop</button></div>" +
       "<div class=\"row\"><button id=\"connect\" class=\"ghost\">Connect</button>" +
@@ -456,12 +455,6 @@ function createPlugin(host) {
       ".then(function(body){if(body){view=body;paint();}" +
       "if(body&&body.connected&&body.state!=='idle'){setTimeout(tick,1000);}" +
       "else{watching=false;}}).catch(function(){watching=false;});})();}" +
-      // Apply sends both values to the grinder without starting it.
-      "function apply(){var grind=Number($('grind').value);var rpm=Number($('rpm').value);" +
-      "return api('set-grind',{setting:grind}).then(function(){return api('rpm',{rpm:rpm});});}" +
-      "$('apply').addEventListener('click',function(){note('Applying\u2026');" +
-      "apply().then(load).then(function(){note('Applied');})" +
-      ".catch(function(error){note(error.message||'Could not apply');});});" +
       // Start sends the values on the page with the request, so what is shown
       // is what is ground. The answer arrives once the grinder has moved, which
       // takes a few seconds.

@@ -5,7 +5,7 @@ xBloom Studio grinder over Bluetooth: grind size (1 to 80), RPM (60 to 120,
 in steps of 10), and start/stop.
 
 > **Unofficial test build.** The plugin was written by
-> [tadelv](https://github.com/tadelv). Version 1.2.0 is an unofficial test
+> [tadelv](https://github.com/tadelv). Version 1.2.x is an unofficial test
 > build of start/stop. Use it at your own risk, and stay near the grinder
 > while testing.
 
