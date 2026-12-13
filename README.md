@@ -84,5 +84,6 @@ PARTICULAR PURPOSE. The full text is in [LICENSE](LICENSE).
 
 Changes from the original: this build adds start/stop (1.2.0), removes the
 Apply button from the control page (1.2.1), and says on the control page how a
-run ended, "Grinding done" when the grinder runs out of beans or "Stopped"
-(1.2.2).
+run ended (1.2.2, corrected in 1.2.3): "Grinding done" when the grinder was
+grinding and stopped without being told to, as it does when the beans run out,
+or "Stopped" when a stop was sent.

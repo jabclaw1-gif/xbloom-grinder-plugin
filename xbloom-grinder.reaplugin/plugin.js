@@ -187,7 +187,9 @@ function createPlugin(host) {
   // connected, phase, grind, rpm. The driver callbacks below keep it current,
   // and it never needs the grinder to be connected, so `skin` cannot block.
   // `finished` is why the last run ended, until the next one starts: "done"
-  // (the grinder ran out of beans and stopped itself) or "stopped".
+  // (the grinder was grinding and stopped without being told to, as it does
+  // when the beans run out), "empty" (the same, and it reported an empty
+  // hopper), or "stopped" (a STOP was sent, or it never got to grinding).
   const live = {
     connected: false,
     phase: "idle",
@@ -459,7 +461,8 @@ function createPlugin(host) {
       ".then(function(body){if(body){view=body;paint();}" +
       "if(body&&body.connected&&body.state!=='idle'){setTimeout(tick,1000);}" +
       "else{watching=false;" +
-      "if(body&&body.finished==='done')note('Grinding done \u00b7 hopper empty');" +
+      "if(body&&body.finished==='done')note('Grinding done');" +
+      "else if(body&&body.finished==='empty')note('Grinding done \u00b7 hopper empty');" +
       "else if(body&&body.finished==='stopped')note('Stopped');}" +
       "}).catch(function(){watching=false;});})();}" +
       // Start sends the values on the page with the request, so what is shown
@@ -1026,10 +1029,17 @@ function createPlugin(host) {
           function setPhase(state, phase, finished) {
             if (state.phase === phase) return;
             state.phase = phase;
-            updateLive({
-              phase: phase,
-              finished: phase === "idle" ? (finished || "stopped") : null
-            });
+            if (phase === "grinding") state.ground = true;
+            let ended = null;
+            if (phase === "idle") {
+              // The machine ends a run it finished by itself with the same
+              // stop report a commanded STOP gets, so who stopped it decides.
+              ended = finished ||
+                (state.ground && !state.stopCommanded ? "done" : "stopped");
+              state.ground = false;
+              state.stopCommanded = false;
+            }
+            updateLive({ phase: phase, finished: ended });
             const attempt = phase === "busy" && busySupported === false ? "idle" : phase;
             // Notification-driven publish; a stale session here must not kill
             // the subscription, so swallow it.
@@ -1071,16 +1081,22 @@ function createPlugin(host) {
             if (cmd === CMD_STATUS && payload.length >= 4) {
               const status = readU32(payload, 0);
               if (status === STATUS_GRINDING) setPhase(state, "grinding");
-              else if (status === STATUS_IDLE || status === STATUS_HOME) setPhase(state, "idle");
+              else if (status === STATUS_IDLE || status === STATUS_HOME) {
+                if (state.phase !== "idle") log("run ended by status " + status);
+                setPhase(state, "idle");
+              }
               return;
             }
             if (cmd === CMD_NO_BEANS) {
               log("no beans detected — grinder stopped itself");
-              setPhase(state, "idle", "done");
-              updateLive({ finished: "done" });
+              setPhase(state, "idle", "empty");
+              // The report can follow the stop report, with the phase idle
+              // already: a run that just ended by itself still takes it.
+              if (live.finished === "done") updateLive({ finished: "empty" });
               return;
             }
             if (CMD_STOPPED.indexOf(cmd) >= 0) {
+              if (state.phase !== "idle") log("run ended by report 0x" + cmd.toString(16));
               setPhase(state, "idle");
               return;
             }
@@ -1133,6 +1149,8 @@ function createPlugin(host) {
             }
             state.starting = true;
             state.stopRequested = false;
+            state.stopCommanded = false;
+            state.ground = false;
             try {
               if (state.sleeping) await wake(state);
 
@@ -1187,7 +1205,9 @@ function createPlugin(host) {
                 waiters: [],
                 sleeping: false,
                 starting: false,
-                stopRequested: false
+                stopRequested: false,
+                stopCommanded: false,
+                ground: false
               };
               if (active) retireState(active);
               active = state;
@@ -1258,6 +1278,7 @@ function createPlugin(host) {
               const state = requireActive();
               // Cancels a start that is still waiting to send its START.
               state.stopRequested = true;
+              if (state.phase !== "idle" || state.starting) state.stopCommanded = true;
               if (state.phase === "idle") {
                 // Nothing reported running: send it once, best effort. During
                 // a start, look again in case the START had already landed.
