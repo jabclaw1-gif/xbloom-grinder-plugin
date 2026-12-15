@@ -62,6 +62,18 @@ observed behaviour against the live device. No vendor protocol specification,
 SDK, source code, firmware or integration documentation was used or is
 included in this repository.
 
+## Two frames in one notification
+
+The grinder sends a heartbeat every tenth of a second, and now and then puts a
+report into the same Bluetooth notification as a heartbeat. A run log from a
+physical grinder (1.2.5) showed four such notifications in two runs, one of
+them with the "grinding" status behind a heartbeat. Up to 1.2.5 the plugin
+read only the first frame of a notification, so a report behind a heartbeat
+was lost; had it been the report that ends a run, the page would have gone on
+saying that the grinder runs. From 1.2.6 every frame in a notification is
+read: a frame's sixth byte is its whole length, and the notification is cut
+there.
+
 ## Driver type
 
 The plugin declares Decaid's `grinder` driver type with three capabilities.
@@ -149,6 +161,9 @@ empty, so that such a run can be stopped sooner than the time limit.
   `http://<tablet address>:8080/api/v1/plugins/xbloom-grinder.reaplugin/recording`
   (add `?format=json` for JSON).
 
+A frame that came in the same Bluetooth notification as the one before it is
+marked as such.
+
 The log is kept in memory only: it is lost when the plugin reloads or Decaid
 restarts, so read it before changing a plugin setting. It holds Bluetooth
 frames and times, nothing else.
@@ -224,7 +239,8 @@ form, the dashboard surfaces and the control page. For this build it also
 covers start and stop (including a grinder that does not answer, and a STOP
 that is ignored), the ways a run ends, waking a sleeping grinder, the hidden
 Mock button, the time limit (including a grinder that never confirms the
-stop) and the run log. GitHub runs both on every push and before every
+stop), the run log, and notifications that carry more than one frame, with
+frames copied from a physical grinder's run log. GitHub runs both on every push and before every
 release.
 
 ## Verified
@@ -232,6 +248,9 @@ release.
 - **On a physical xBloom Studio**, by this repository's owner, from the
   control page: start, stop, and the "Grinding done" and "Stopped" messages
   (1.2.3).
+- **On a physical xBloom Studio**, from a run log its owner sent (1.2.5): the
+  run log itself, and two runs that the grinder ended by itself, one of them
+  with its empty-hopper report 30 seconds after grinding began.
 - **In Decaid's simulator with the mock grinder**: the control page end to
   end, including the Mock button appearing and disappearing with the setting
   (1.2.4); a mock run stopped by a 5 second limit, 5.0 s after grinding
@@ -239,7 +258,9 @@ release.
   (1.2.5).
 - **Offline**: everything in [Tests](#tests).
 
-Not yet tried on a physical grinder: the time limit and the run log (1.2.5).
+Not yet seen on a physical grinder: the time limit stopping a run (both
+recorded runs ended before it), and 1.2.6's reading of joined frames, which is
+tested against frames copied from that log.
 
 Known limits, from testing on the grinder:
 
@@ -299,3 +320,5 @@ or "Stopped" when a stop was sent. 1.2.4 hides the control page's Mock button
 unless the plugin's Mock grinder setting is on, fixes a run that needed a
 second STOP reading as "Grinding done", and adapts the original's offline
 tests to this build. 1.2.5 adds the time limit on a run and the run log.
+1.2.6 reads every frame of a Bluetooth notification that carries more than
+one.

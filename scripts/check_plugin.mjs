@@ -1493,7 +1493,7 @@ const frameCmds = (run) => run.frames.concat(run.lastFrames).map((f) => f.dir + 
   assert.equal(empty.status, 200, "the run log answers");
   assert.match(empty.headers["Content-Type"], /^text\/plain/, "as plain text");
   assert.match(empty.body, /No run has been recorded/, "and says when there is none");
-  assert.match(empty.body, /plugin 1\.2\.5/, "with the plugin's version");
+  assert.match(empty.body, /plugin \d+\.\d+\.\d+ /, "with the plugin's version");
   assert.equal((await t.call("recording", {}, "POST")).status, 405, "the run log needs GET");
   assert.deepEqual((await t.runLog()).runs, [], "no runs as JSON either");
 }
@@ -1665,6 +1665,82 @@ const frameCmds = (run) => run.frames.concat(run.lastFrames).map((f) => f.dir + 
   await flush();
   assert.equal(page.elementFor("logbox").hidden, true, "a second press hides it");
   assert.match(uiPage.body, /<div id="logbox" hidden>/, "and it starts hidden");
+}
+
+// --- Two frames in one notification ------------------------------------------
+
+// Frames as a physical grinder sent them (copied from a run log), with their
+// true length byte and checksum.
+const REAL = {
+  heartbeat: "5802074b9e10000000c100000000fd32",
+  heartbeat2: "580207155010000000c10000000016b5",
+  statusGrinding: "580207571f10000000c122000000b399",
+  grindStart: "5802073a9e0c000000c1ec0c",
+  reached: "5802074e9e10000000c1500000002fec",
+  noBeans: "580207459e0c000000c15404",
+  stopped: "5802073b9e0c000000c13993",
+};
+const joinedNote = (...names) =>
+  Buffer.from(names.map((name) => REAL[name]).join(""), "hex").toString("base64");
+
+// The report behind a heartbeat is read: as the grinder sent it, the
+// "grinding" status came in the same notification as a heartbeat.
+{
+  const t = await connected({}, { StopAfterSeconds: 0 }, QUICK);
+  t.grinder.notify(joinedNote("heartbeat", "statusGrinding"));
+  assert.equal((await t.state()).state, "grinding", "a status behind a heartbeat is read");
+
+  // The end of the run behind a heartbeat: without this the page would go on
+  // saying that it grinds.
+  t.grinder.notify(joinedNote("heartbeat2", "stopped"));
+  let view = await t.state();
+  assert.equal(view.state, "idle", "a stop report behind a heartbeat ends the run");
+  assert.equal(view.finished, "done", "as a run that ended by itself");
+
+  // Three in one, and the empty-hopper report last.
+  await pause(30);
+  t.grinder.notify(joinedNote("reached", "heartbeat2", "grindStart"));
+  assert.equal((await t.state()).state, "grinding", "the frames before a heartbeat still count");
+  t.grinder.notify(joinedNote("heartbeat", "heartbeat2", "noBeans"));
+  view = await t.state();
+  assert.equal(view.state, "idle", "the third frame of a notification is read");
+  assert.equal(view.finished, "empty", "and it is the empty-hopper report");
+
+  // The run log lists them one by one, and says which came together.
+  const run = (await t.runLog()).runs[0];
+  const lines = run.frames.filter((f) => f.t >= 0);
+  assert.deepEqual(lines.map((f) => cmdOf(f.hex).toString(16)), ["9e4b", "1f57", "5015", "9e3b"],
+    "each frame has its own line");
+  assert.deepEqual(lines.map((f) => !!f.joined), [false, true, false, true], "joined frames are marked");
+  assert.equal(lines[1].hex, REAL.statusGrinding, "each with its own bytes");
+  assert.deepEqual(run.summary["< 1f57"].payloads, { "22000000": 1 }, "and its own payload in the summary");
+  assert.match((await t.call("recording", undefined, "GET")).body,
+    /< 1f57 580207571f10000000c122000000b399  \(same notification as the line above\)/,
+    "the text marks it too");
+}
+
+// A stop waits for the stop report, also when it comes behind a heartbeat.
+{
+  const t = await grinding({ stop: "silent" }, { StopAfterSeconds: 0 }, QUICK);
+  const stopping = t.call("stop");
+  await until(async () => t.grinder.cmds().includes(0x0db1), "the STOP being written");
+  t.grinder.notify(joinedNote("heartbeat", "stopped"));
+  assert.equal((await stopping).status, 200, "the stop is confirmed by the joined report");
+  assert.equal((await t.state()).finished, "stopped", "and reads as stopped");
+}
+
+// Bytes that do not divide into whole frames are read as one frame, as before.
+{
+  const t = await connected({}, { StopAfterSeconds: 0 }, QUICK);
+  const odd = Buffer.from(REAL.grindStart + "5802", "hex").toString("base64");
+  t.grinder.notify(odd);
+  assert.equal((await t.state()).state, "grinding", "a frame with stray bytes after it is still read");
+  const cut = Buffer.from(REAL.heartbeat + REAL.stopped.slice(0, 12), "hex").toString("base64");
+  t.grinder.notify(cut);
+  assert.equal((await t.state()).state, "grinding", "half a frame is not acted on");
+  const run = (await t.runLog()).runs[0];
+  assert.ok(run.frames.some((f) => f.hex === REAL.heartbeat + REAL.stopped.slice(0, 12)),
+    "and is kept whole in the run log");
 }
 
 // Nothing may be left waiting: every plugin made here is unloaded.

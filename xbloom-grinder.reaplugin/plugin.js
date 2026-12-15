@@ -24,7 +24,7 @@ function createPlugin(host) {
   const DEFAULT_GRIND = 50;
   const DEFAULT_RPM = 60;
 
-  const VERSION = "1.2.5";
+  const VERSION = "1.2.6";
   const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
   // Heartbeats: never logged or acted on.
   const CMD_HEARTBEAT = [0x9e4b, 0x9e4a, 0x5015];
@@ -196,12 +196,15 @@ function createPlugin(host) {
 
   // dir is ">" (written to the grinder) or "<" (notified by it). `bytes` is
   // null for a notification that did not decode; its text is kept instead.
-  function recordFrame(dir, bytes, raw) {
+  // `joined` marks a frame that arrived in the same notification as the one
+  // before it.
+  function recordFrame(dir, bytes, raw, joined) {
     const entry = {
       at: Date.now(),
       dir: dir,
       hex: bytes ? toHex(bytes) : null,
-      raw: bytes ? null : String(raw).slice(0, 120)
+      raw: bytes ? null : String(raw).slice(0, 120),
+      joined: !!joined
     };
     if (recorder.current) {
       addToRun(recorder.current, entry);
@@ -301,7 +304,8 @@ function createPlugin(host) {
     if (!entry.hex) return seconds + " " + entry.dir + " ???? (not a frame) " + entry.raw;
     const framed = entry.hex.length >= 24 && entry.hex.slice(0, 2) === "58";
     const cmd = framed ? entry.hex.slice(8, 10) + entry.hex.slice(6, 8) : "????";
-    return seconds + " " + entry.dir + " " + cmd + " " + entry.hex;
+    return seconds + " " + entry.dir + " " + cmd + " " + entry.hex +
+      (entry.joined ? "  (same notification as the line above)" : "");
   }
 
   // Plain text, so it can be copied into a message as it is.
@@ -357,7 +361,8 @@ function createPlugin(host) {
               t: (entry.at - run.startedAt) / 1000,
               dir: entry.dir,
               hex: entry.hex,
-              raw: entry.raw || undefined
+              raw: entry.raw || undefined,
+              joined: entry.joined || undefined
             };
           });
         };
@@ -1164,6 +1169,23 @@ function createPlugin(host) {
     return u;
   }
 
+  // The grinder sometimes puts two frames into one notification, most often a
+  // report next to one of its heartbeats (seen on a physical grinder: the
+  // "grinding" status behind a heartbeat, a heartbeat behind the grind start).
+  // Byte 5 of a frame is its whole length, so the notification is cut there.
+  // Bytes that do not divide into whole frames are handed on as they came.
+  function splitFrames(bytes) {
+    const frames = [];
+    let at = 0;
+    while (at < bytes.length) {
+      const length = at + 5 < bytes.length ? bytes[at + 5] : 0;
+      if (bytes[at] !== 0x58 || length < 12 || at + length > bytes.length) return [bytes];
+      frames.push(bytes.slice(at, at + length));
+      at += length;
+    }
+    return frames.length > 0 ? frames : [bytes];
+  }
+
   function readU32(bytes, offset) {
     return (bytes[offset] | (bytes[offset + 1] << 8) |
       (bytes[offset + 2] << 16) | (bytes[offset + 3] << 24)) >>> 0;
@@ -1406,9 +1428,21 @@ function createPlugin(host) {
 
           function onNotify(state, data) {
             if (state.stopped) return;
-            const bytes = decodeBase64(data);
-            recordFrame("<", bytes, data);
-            if (!bytes || bytes.length < 11 || bytes[0] !== 0x58) return;
+            const all = decodeBase64(data);
+            if (!all) {
+              recordFrame("<", null, data);
+              return;
+            }
+            const frames = splitFrames(all);
+            for (let i = 0; i < frames.length; i++) {
+              if (state.stopped) return;
+              recordFrame("<", frames[i], null, i > 0);
+              onFrame(state, frames[i]);
+            }
+          }
+
+          function onFrame(state, bytes) {
+            if (bytes.length < 11 || bytes[0] !== 0x58) return;
             const cmd = bytes[3] | (bytes[4] << 8);
             const payload = bytes.slice(10, bytes.length - 2);
 
