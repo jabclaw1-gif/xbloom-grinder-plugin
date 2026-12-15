@@ -4,13 +4,13 @@ A [Decaid](https://github.com/decentespresso/decaid) plugin that drives an
 xBloom Studio grinder over Bluetooth: grind size (1 to 80), RPM (60 to 120,
 in steps of 10), and start/stop.
 
-> **Unofficial test build.** This is a copy of
+> **Unofficial build.** This is a copy of
 > [tadelv/decaid-xbloom-grinder](https://github.com/tadelv/decaid-xbloom-grinder),
 > the original plugin by [tadelv](https://github.com/tadelv). Version 1.2.x
-> is an unofficial test build of start/stop, which the original's releases
-> do not include yet. Use it at your own risk, and stay near the grinder
-> while testing. For the supported plugin, install from the original
-> repository.
+> adds start/stop, which the original's releases do not include yet.
+> Start/stop is tested on a physical xBloom Studio (see
+> [Verified](#verified)), but this build is not supported by the original
+> author. For the supported plugin, install from the original repository.
 
 ## Install on a tablet
 
@@ -31,15 +31,177 @@ curl -X POST http://<tablet-ip>:8080/api/v1/plugins/install/github-release \
   -d '{"repo": "jabclaw1-gif/xbloom-grinder-plugin"}'
 ```
 
+### After installing or updating
+
+Decaid drops the plugin's Bluetooth session when it loads a new version, so
+the grinder comes back as discovered, not connected. **Reconnect it** (in
+Decaid's device management, or with the control page's Connect button) before
+using it.
+
+To update by hand, open **Settings → Plugins**, tap the cogwheel next to the
+plugin and choose **Check for updates**.
+
 ## How it connects
 
-The plugin matches Bluetooth devices whose name starts with `XBLOOM`, sends
-the vendor session handshake, and then accepts grind size, RPM, start and
-stop. It answers Decaid's grinder API and exposes a **Defaults** settings
-page.
+The plugin matches Bluetooth devices whose name starts with `XBLOOM` (the
+grinder advertises `XBLOOM` followed by the last six digits of its serial
+number), sends the vendor session handshake, and then accepts grind size, RPM,
+start and stop. The xBloom coffee machine advertises `XBLOOM` too; the plugin
+was written for the Studio grinder, firmware `V12.0D.500`, and its Bluetooth
+service IDs were read from that firmware.
 
-The plugin setting **Mock grinder** simulates a connected grinder without
-hardware, for working on skins and dashboards.
+The plugin owns the device protocol. Decaid owns discovery, the Bluetooth
+connection and the device list.
+
+## Protocol provenance
+
+From the original project: the protocol was derived by observing Bluetooth
+communications between an xBloom Studio grinder and software running on an
+Android device, using Android's HCI snoop logging, and then validating the
+observed behaviour against the live device. No vendor protocol specification,
+SDK, source code, firmware or integration documentation was used or is
+included in this repository.
+
+## Driver type
+
+The plugin declares Decaid's `grinder` driver type with three capabilities.
+Decaid exposes the grinder through `/api/v1/grinder/*` and
+`/ws/v1/grinder/snapshot`.
+
+| Capability | Handler | Control |
+|---|---|---|
+| `startStop` | `start()`, `stop()` | starts on the grind and RPM last set |
+| `grindSetting` | `setGrindSetting(setting)` | 1 to 80, step 1 |
+| `rpmControl` | `setRpm(rpm)` | 60 to 120, step 10 |
+
+Setting the grind or RPM only stores the target on the grinder. The burr moves
+when a grind starts.
+
+## Snapshot
+
+The driver publishes `{state, setting, rpm}` to Decaid:
+
+| Field | Source | Meaning |
+|---|---|---|
+| `state` | the grinder's reports | `busy` while the burr moves to the target, `grinding` once grinding starts, `idle` when stopped or at rest |
+| `setting` | last set, or the stored default | grind size |
+| `rpm` | last set, or the stored default | RPM |
+
+If the installed Decaid does not accept `busy` as a grinder state, the plugin
+reports `idle` in its place automatically.
+
+## Start and stop
+
+**Start** sends the grind and RPM, waits for the grinder to open its grind
+page, then sends START and waits for the grinder to report movement. If it
+does not, START is sent once more; after that the start fails with a message
+saying whether the grinder acknowledged it. A grinder that reported itself
+asleep is sent the handshake first to wake it.
+
+**Stop** sends STOP and waits for the grinder's stop report. A STOP that
+arrives while the burr is still moving can be acknowledged and then ignored,
+so the plugin checks that the grinder stayed stopped and sends STOP once more
+if it did not. If the stop is never confirmed, the page says to stop the
+grinder with its knob.
+
+**How a run ended** is shown on the control page and in the plugin's `state`
+answer (`finished`):
+
+| Page says | `finished` | When |
+|---|---|---|
+| Grinding done | `done` | the grinder was grinding and stopped without the plugin sending a stop |
+| Grinding done · hopper empty | `empty` | the grinder reported that the beans ran out |
+| Stopped | `stopped` | the plugin sent a stop |
+
+A run stopped with the knob on the grinder reads as "Grinding done", because
+the grinder reports it the same way as a run it ended by itself.
+
+## Control page
+
+The plugin serves its own page (`ui`), which the Streamline skin opens over the
+dashboard from its Grinder button. It shows the grinder's state, takes a
+grind and an RPM, and has **Start grinding**, **Stop**, **Connect** and
+**Close**. Start sends the values on the page with the request, so what is
+shown is what is ground.
+
+**Connect** asks Decaid to connect or disconnect the paired grinder
+(`PUT /api/v1/devices/connect` and `disconnect`), so a dropped grinder can be
+brought back without leaving the dashboard. It is disabled until a grinder has
+been paired.
+
+## Dashboard surfaces
+
+On the [Streamline](https://github.com/allofmeng/streamline_project) skin the
+plugin adds three pieces to the dashboard, through the skin's plugin-surfaces
+protocol. No plugin code runs in the skin.
+
+| Surface | Where | Shows |
+|---|---|---|
+| RPM line | under the Grind label | the current RPM (`90 rpm`), highlighted while the grinder is running; a tap opens the skin's numpad and sets it |
+| Grind pill | under the Grind value | the current grind (`Grind 45`); a tap opens the skin's numpad and sets the grinder's grind |
+| Grinder button | the dashboard header | the current grind and RPM, or that the grinder is offline; opens the control page |
+
+The plugin tells the skin whenever its view of the grinder changes (connect,
+disconnect, a new grind or RPM, a run starting or ending), so these stay
+current without waiting for the skin's once-a-minute check. They are built
+from the plugin's memory of the grinder, so they show "Grinder offline" before
+any grinder is connected.
+
+## Mock grinder
+
+For working on skins and dashboards with no grinder. Turn on the plugin
+setting **Mock grinder** and the control page shows a **Mock** button; the
+button switches a simulated grinder on and off. With the setting off the
+button is hidden (from 1.2.4), so it cannot be pressed by mistake in a cafe.
+If a mock is still running when the setting is turned off, the button stays
+until the mock is switched off.
+
+The simulated grinder answers the real protocol frames (a START moves the
+burr, reaches the target, grinds for a few seconds and then runs out of
+beans), so the plugin's own logic runs unchanged. The page and the dashboard
+mark it `MOCK`. Decaid's own grinder device stays disconnected while it is on.
+
+## Defaults per grinder
+
+Decaid's device management opens a small **Defaults** form for the grinder:
+the grind and RPM applied when it connects, stored per grinder.
+
+## Tests
+
+```bash
+node scripts/check.mjs
+```
+
+```bash
+node scripts/check_plugin.mjs
+```
+
+Both run offline: no Decaid, no hardware, no dependencies. The first validates
+the manifest and checks that `plugin.js` parses. The second is the original
+project's suite, adapted to this build: it loads `plugin.js` against a fake
+grinder and checks the frames it writes, the reported states, the defaults
+form, the dashboard surfaces and the control page. For this build it also
+covers start and stop (including a grinder that does not answer, and a STOP
+that is ignored), the three ways a run ends, waking a sleeping grinder, and
+the hidden Mock button. GitHub runs both on every push and before every
+release.
+
+## Verified
+
+- **On a physical xBloom Studio**, by this repository's owner, from the
+  control page: start, stop, and the "Grinding done" and "Stopped" messages
+  (1.2.3).
+- **In Decaid's simulator with the mock grinder**: the control page end to
+  end, including the Mock button appearing and disappearing with the setting
+  (1.2.4).
+- **Offline**: everything in [Tests](#tests).
+
+Known limits, from testing on the grinder:
+
+- Started with an empty hopper, the grinder keeps running; it does not stop by
+  itself. Stop it from the page or with the knob.
+- A stop with the knob reads as "Grinding done", not "Stopped".
+- Starting a grinder that has gone to sleep has not been tested on hardware.
 
 ## Repository layout
 
@@ -48,8 +210,9 @@ hardware, for working on skins and dashboards.
 | `xbloom-grinder.reaplugin/manifest.json` | Plugin metadata, permissions and grinder driver declaration |
 | `xbloom-grinder.reaplugin/plugin.js` | The plugin |
 | `scripts/check.mjs` | Validates the manifest and checks `plugin.js` parses |
-| `.github/workflows/check.yml` | Runs the check on every push and pull request |
-| `.github/workflows/release.yml` | Builds and publishes a release when a version tag is pushed |
+| `scripts/check_plugin.mjs` | The offline tests (see [Tests](#tests)) |
+| `.github/workflows/check.yml` | Runs both checks on every push and pull request |
+| `.github/workflows/release.yml` | Runs both checks, then builds and publishes a release |
 
 ## Releasing a new version
 
@@ -86,4 +249,7 @@ Changes from the original: this build adds start/stop (1.2.0), removes the
 Apply button from the control page (1.2.1), and says on the control page how a
 run ended (1.2.2, corrected in 1.2.3): "Grinding done" when the grinder was
 grinding and stopped without being told to, as it does when the beans run out,
-or "Stopped" when a stop was sent.
+or "Stopped" when a stop was sent. 1.2.4 hides the control page's Mock button
+unless the plugin's Mock grinder setting is on, fixes a run that needed a
+second STOP reading as "Grinding done", and adapts the original's offline
+tests to this build.

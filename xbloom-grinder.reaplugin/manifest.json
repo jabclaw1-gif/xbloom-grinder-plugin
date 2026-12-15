@@ -56,7 +56,7 @@
     "MockGrinder": {
       "type": "boolean",
       "label": "Mock grinder",
-      "description": "For development. Shows a Mock button on the grinder's control page and simulates a connected xBloom grinder without hardware: the dashboard surfaces and the control overlay work, but Decaid's own grinder device stays disconnected.",
+      "description": "For development. Shows a Mock button on the grinder's control page. The button switches a simulated xBloom grinder on and off, with no hardware: the dashboard surfaces and the control page work, but Decaid's own grinder device stays disconnected.",
       "default": false,
       "secure": false
     }

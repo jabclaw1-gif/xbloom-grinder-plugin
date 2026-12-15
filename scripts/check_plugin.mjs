@@ -51,13 +51,13 @@ const session = {
 
 // The plugin's test seam: its real waits are sized for a machine changing page.
 const FAST = {
-  handshakeAck: 5,
+  handshakeAck: 50,
   handshakeSettle: 1,
   wake: 20,
   pageSettle: 5,
-  startWait: 40,
-  stopWait: 40,
-  stopVerify: 10,
+  startWait: 150,
+  stopWait: 150,
+  stopVerify: 30,
   mockMove: 10,
   mockGrind: 60,
 };
@@ -561,7 +561,9 @@ const light = await plugin.__httpRequestHandler(uiRequest({}, { theme: "light" }
 assert.match(light.body, /data-theme="light"/, "light theme");
 
 // The page in a stub DOM: message order, REST sequencing, close behaviour.
-function openPage(html, search, href) {
+// `stateExtra` is merged into what the page's `state` read answers, read at
+// the time of each request, so a test can change it while the page is open.
+function openPage(html, search, href, stateExtra = {}) {
   const posts = [];
   const fetches = [];
   const assigned = [];
@@ -598,7 +600,10 @@ function openPage(html, search, href) {
     // The page reads the plugin's own `state` endpoint and posts to its action
     // endpoints; the stub answers both shapes.
     const body = /(^|\/)state$/.test(url)
-      ? { connected: true, state: "idle", setting: "50", rpm: 90, mock: false }
+      ? Object.assign(
+          { connected: true, state: "idle", setting: "50", rpm: 90, mock: false },
+          stateExtra,
+        )
       : {};
     return Promise.resolve({
       ok: true,
@@ -908,6 +913,349 @@ assert.deepEqual(bad.assigned, ["/"], "a non-http returnTo is not followed");
     realWrites.length > mockWrites,
     "after the mock is off, the real driver receives frames again",
   );
+}
+
+// --- Start, stop and how a run ended (this build) --------------------------
+
+// A plugin of its own, with the short waits, and the calls a test needs.
+async function loadPlugin(settings, stored = {}) {
+  let p = null;
+  let boundFactory = null;
+  const kept = new Map(Object.entries(stored));
+  const pluginHost = {
+    xbloomTiming: FAST,
+    log: () => {},
+    emit: () => {},
+    storage: (cmd) => {
+      if (cmd.type === "read") {
+        const value = kept.has(cmd.key) ? kept.get(cmd.key) : null;
+        queueMicrotask(() =>
+          p.onEvent({ name: "storageRead", payload: { key: cmd.key, value } }),
+        );
+      } else {
+        kept.set(cmd.key, cmd.data);
+        queueMicrotask(() => p.onEvent({ name: "storageWrite", payload: cmd.data }));
+      }
+    },
+    devices: { bindDriver: async (_id, f) => { boundFactory = f; } },
+  };
+  p = createPlugin(pluginHost);
+  await p.onLoad(settings);
+  const call = (endpoint, body, method = "POST") =>
+    p.__httpRequestHandler({
+      requestId: endpoint, endpoint, method, headers: {}, body, query: {},
+    });
+  const state = async () => JSON.parse((await call("state", undefined, "GET")).body);
+  return { plugin: p, create: (device) => boundFactory.create(device), call, state };
+}
+
+const cmdOf = (hex) => parseInt(hex.slice(8, 10) + hex.slice(6, 8), 16);
+const u32At = (hex, index) => Buffer.from(hex, "hex").readUInt32LE(index);
+
+// A grinder on the other end of the link: it answers the frames the driver
+// writes, a moment later, the way the machine was seen to. `start` is "run"
+// (acknowledge, move, grind), "ack" (acknowledge only) or "silent"; `stop` is
+// "report" or "silent".
+function makeGrinder(behaviour = {}) {
+  const grinder = {
+    writes: [],
+    published: [],
+    start: behaviour.start || "run",
+    stop: behaviour.stop || "report",
+    notify: null,
+    send(cmd, payload = []) {
+      if (grinder.notify) grinder.notify(notifyFrame(cmd, payload));
+    },
+    cmds(from = 0) {
+      return grinder.writes.slice(from).map(cmdOf);
+    },
+  };
+  const answer = (cmd) => {
+    if (cmd === 0x1fa4) grinder.send(0x1fa4);
+    if (cmd === 0x0dac && grinder.start !== "silent") {
+      grinder.send(0x0dac, [42, 0, 0, 0]);
+      if (grinder.start === "run") {
+        grinder.send(0x9e39, [42, 0, 0, 0]);
+        setTimeout(() => grinder.send(0x9e4e, [42, 0, 0, 0]), 3);
+      }
+    }
+    if (cmd === 0x0db1 && grinder.stop === "report") {
+      grinder.send(0x0db1);
+      grinder.send(0x9e3b);
+    }
+  };
+  grinder.session = {
+    gatt: {
+      discoverServices: async () => [SERVICE],
+      subscribe: async (_s, _c, cb) => {
+        grinder.notify = cb;
+        return { unsubscribe: async () => {} };
+      },
+      writeWithoutResponse: async (_s, _c, data) => {
+        const hex = Buffer.from(data, "base64").toString("hex");
+        grinder.writes.push(hex);
+        setTimeout(() => answer(cmdOf(hex)), 1);
+      },
+      onDisconnect: () => {},
+    },
+    publish: async (snap) => grinder.published.push(snap),
+    reportDisconnected: async () => {},
+  };
+  return grinder;
+}
+
+const until = async (test, what) => {
+  for (let i = 0; i < 400; i++) {
+    if (await test()) return;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  assert.fail("timed out waiting for " + what);
+};
+
+// A connected grinder, running: started from the page's endpoint and grinding.
+async function connected(behaviour) {
+  const t = await loadPlugin();
+  const grinder = makeGrinder(behaviour);
+  const driver = t.create({ id: "grinder-1", name: "XBLOOM" });
+  await driver.connect(grinder.session);
+  return Object.assign(t, { grinder, driver });
+}
+async function grinding(behaviour) {
+  const t = await connected(behaviour);
+  const started = await t.call("start", { setting: 42, rpm: 90 });
+  assert.equal(started.status, 200, "start accepted");
+  await until(async () => (await t.state()).state === "grinding", "grinding");
+  return t;
+}
+
+// Connect opens with the session handshake, and start is refused without it.
+{
+  const t = await loadPlugin();
+  const noGrinder = await t.call("start", { setting: 42, rpm: 90 });
+  assert.equal(noGrinder.status, 503, "start without a grinder is refused");
+  assert.match(JSON.parse(noGrinder.body).error, /No xBloom grinder/, "and says why");
+  assert.equal((await t.call("stop")).status, 503, "stop without a grinder is refused");
+  assert.equal((await t.call("start", {}, "GET")).status, 405, "start needs POST");
+  assert.equal((await t.call("stop", {}, "GET")).status, 405, "stop needs POST");
+}
+
+// Start: the set frame with the page's values, then START carrying them. The
+// run then ends by itself, and the state says so.
+{
+  const t = await connected();
+  assert.equal(t.grinder.cmds()[0], 0x1fa4, "connect opens with the handshake");
+  assert.equal((await t.state()).finished, null, "nothing has run yet");
+
+  const before = t.grinder.writes.length;
+  const started = await t.call("start", { setting: 42, rpm: 90 });
+  assert.equal(started.status, 200, "start accepted");
+  assert.deepEqual(t.grinder.cmds(before), [0x1f46, 0x0dac], "set, then START");
+  const startFrame = t.grinder.writes.at(-1);
+  assert.deepEqual(
+    [u32At(startFrame, 10), u32At(startFrame, 14), u32At(startFrame, 18)],
+    [1000, 42, 90],
+    "START carries the grind and rpm",
+  );
+  assert.notEqual(JSON.parse(started.body).state, "idle", "the answer reports the run");
+
+  await until(async () => (await t.state()).state === "grinding", "grinding");
+  let view = await t.state();
+  assert.equal(view.setting, "42", "the started grind is the current one");
+  assert.equal(view.rpm, 90, "the started rpm is the current one");
+  assert.equal(view.finished, null, "a run in progress has not ended");
+
+  const again = await t.call("start", { setting: 42, rpm: 90 });
+  assert.equal(again.status, 503, "a second start while running is refused");
+  assert.match(JSON.parse(again.body).error, /already running/, "and says why");
+
+  // The machine stops by itself with its stop report: the grind is done.
+  t.grinder.send(0x9e3b);
+  view = await t.state();
+  assert.equal(view.state, "idle", "stop report → idle");
+  assert.equal(view.finished, "done", "a run nobody stopped is done");
+  assert.equal(t.grinder.published.at(-1).state, "idle", "Decaid is told it is idle");
+
+  // The hopper-empty report can follow the stop report.
+  t.grinder.send(0x9e45);
+  assert.equal((await t.state()).finished, "empty", "hopper empty after the stop report");
+
+  // The next start clears how the last run ended.
+  await t.call("start", { setting: 42, rpm: 90 });
+  assert.equal((await t.state()).finished, null, "a new run clears the last ending");
+}
+
+// The hopper-empty report alone also ends the run.
+{
+  const t = await grinding();
+  t.grinder.send(0x9e45);
+  const view = await t.state();
+  assert.equal(view.state, "idle", "hopper empty → idle");
+  assert.equal(view.finished, "empty", "and says the hopper is empty");
+}
+
+// A status report of idle ends the run the same way.
+{
+  const t = await grinding();
+  t.grinder.send(0x1f57, [2, 0, 0, 0]);
+  const view = await t.state();
+  assert.equal(view.state, "idle", "status idle → idle");
+  assert.equal(view.finished, "done", "and the run is done");
+}
+
+// Stop: the STOP frame, and the same stop report now reads as stopped.
+{
+  const t = await grinding();
+  const before = t.grinder.writes.length;
+  const stopped = await t.call("stop");
+  assert.equal(stopped.status, 200, "stop accepted");
+  assert.deepEqual(t.grinder.cmds(before), [0x0db1], "one STOP");
+  const view = await t.state();
+  assert.equal(view.state, "idle", "stopped → idle");
+  assert.equal(view.finished, "stopped", "a run that was told to stop is stopped");
+}
+
+// A grinder that does not confirm the stop: STOP is sent twice, then it fails.
+{
+  const t = await grinding({ stop: "silent" });
+  const before = t.grinder.writes.length;
+  const stopped = await t.call("stop");
+  assert.equal(stopped.status, 503, "an unconfirmed stop fails");
+  assert.match(JSON.parse(stopped.body).error, /did not confirm the stop/, "and says so");
+  assert.deepEqual(t.grinder.cmds(before), [0x0db1, 0x0db1], "STOP was sent twice");
+}
+
+// A grinder that does not answer START: sent twice, then the start fails and
+// nothing is reported as running.
+{
+  const t = await connected({ start: "silent" });
+  const before = t.grinder.writes.length;
+  const started = await t.call("start", { setting: 42, rpm: 90 });
+  assert.equal(started.status, 503, "an unanswered start fails");
+  assert.match(JSON.parse(started.body).error, /did not answer START/, "and says so");
+  assert.deepEqual(t.grinder.cmds(before), [0x1f46, 0x0dac, 0x0dac], "START was sent twice");
+  assert.equal((await t.state()).state, "idle", "nothing is running");
+}
+
+// START acknowledged, but the burr never moves: also a failed start.
+{
+  const t = await connected({ start: "ack" });
+  const started = await t.call("start", { setting: 42, rpm: 90 });
+  assert.equal(started.status, 503, "an acknowledged start that does not move fails");
+  assert.match(JSON.parse(started.body).error, /acknowledged START but did not start/);
+  assert.equal((await t.state()).state, "idle", "nothing is running");
+}
+
+// Values outside the grinder's range never reach it.
+{
+  const t = await connected();
+  const before = t.grinder.writes.length;
+  assert.equal((await t.call("start", { setting: 81, rpm: 90 })).status, 400, "grind 81 refused");
+  assert.equal((await t.call("start", { setting: 42, rpm: 0 })).status, 400, "rpm 0 refused");
+  assert.equal(t.grinder.writes.length, before, "nothing was written");
+}
+
+// Decaid's own start (the startStop capability) runs on the values last set,
+// whatever payload the host passes.
+{
+  const t = await connected();
+  await t.driver.setGrindSetting("33");
+  await t.driver.setRpm(110);
+  await t.driver.start({ anything: true });
+  const startFrame = t.grinder.writes.findLast((hex) => cmdOf(hex) === 0x0dac);
+  assert.deepEqual(
+    [u32At(startFrame, 14), u32At(startFrame, 18)],
+    [33, 110],
+    "host start uses the stored grind and rpm",
+  );
+  await until(async () => (await t.state()).state === "grinding", "grinding");
+  await t.driver.stop();
+  assert.equal((await t.state()).finished, "stopped", "host stop reads as stopped");
+}
+
+// A STOP that lands while the machine is still moving the burr is acknowledged
+// and then dropped: the grind begins anyway. The driver sees that, sends STOP
+// again, and the run still reads as stopped, not as done.
+{
+  const t = await connected();
+  await t.call("start", { setting: 42, rpm: 90 });
+  assert.equal((await t.state()).state, "busy", "the burr is still moving");
+  const before = t.grinder.writes.length;
+  const stopped = await t.call("stop");
+  assert.equal(stopped.status, 200, "stop accepted");
+  assert.deepEqual(t.grinder.cmds(before), [0x0db1, 0x0db1], "STOP was sent again");
+  const view = await t.state();
+  assert.equal(view.state, "idle", "stopped in the end");
+  assert.equal(view.finished, "stopped", "a run stopped on the second STOP is stopped");
+}
+
+// A machine that reported itself asleep gets the handshake again before START.
+{
+  const t = await connected();
+  t.grinder.send(0x1f49);
+  const before = t.grinder.writes.length;
+  const started = await t.call("start", { setting: 42, rpm: 90 });
+  assert.equal(started.status, 200, "start goes ahead on a sleeping machine");
+  assert.deepEqual(
+    t.grinder.cmds(before),
+    [0x1fa4, 0x1f46, 0x0dac],
+    "handshake to wake it, then set and START",
+  );
+}
+
+// --- The control page says how a run ended ---------------------------------
+
+for (const [finished, text] of [
+  ["done", "Grinding done"],
+  ["empty", "Grinding done · hopper empty"],
+  ["stopped", "Stopped"],
+]) {
+  const page = openPage(uiPage.body, "?embed=1&theme=dark", overlayUrl, { finished });
+  await flush();
+  page.elementFor("start").click();
+  for (let i = 0; i < 5; i++) await flush();
+  assert.equal(page.elementFor("note").textContent, text, "page note for " + finished);
+}
+
+// --- The Mock button is for development ------------------------------------
+
+// The page keeps it hidden unless the state says it is available.
+{
+  const hiddenPage = openPage(uiPage.body, "?embed=1&theme=dark", overlayUrl);
+  await flush();
+  assert.equal(hiddenPage.elementFor("mock").hidden, true, "Mock button hidden by default");
+  const shownPage = openPage(uiPage.body, "?embed=1&theme=dark", overlayUrl, {
+    mockAvailable: true,
+  });
+  await flush();
+  assert.equal(shownPage.elementFor("mock").hidden, false, "Mock button shown when available");
+}
+
+// It is available with the plugin's Mock setting on, and while a mock runs.
+{
+  const off = await loadPlugin();
+  assert.equal((await off.state()).mockAvailable, false, "not available by default");
+  await off.call("mock", { on: true });
+  assert.equal((await off.state()).mockAvailable, true, "available while a mock runs");
+  await off.call("mock", { on: false });
+  assert.equal((await off.state()).mockAvailable, false, "and gone again with the mock off");
+
+  // The setting on, with a mock that was switched off earlier.
+  const on = await loadPlugin({ MockGrinder: true }, { mock: "0" });
+  const view = await on.state();
+  assert.equal(view.mock, false, "the stored choice keeps the mock off");
+  assert.equal(view.mockAvailable, true, "available with the Mock setting on");
+}
+
+// The mock grinder runs out of beans by itself, like the machine.
+{
+  const t = await loadPlugin();
+  await t.call("mock", { on: true });
+  const started = await t.call("start", { setting: 42, rpm: 90 });
+  assert.equal(started.status, 200, "the mock grinder starts");
+  await until(async () => (await t.state()).state === "grinding", "mock grinding");
+  await until(async () => (await t.state()).state === "idle", "mock run ending");
+  assert.equal((await t.state()).finished, "empty", "the mock run ends with the hopper empty");
+  await t.call("mock", { on: false });
 }
 
 console.log("check_plugin: OK (BLE writes match the observed device behavior)");

@@ -1297,6 +1297,9 @@ function createPlugin(host) {
                 if (state.stopped || state.phase === "idle") return;
               }
               for (let attempt = 1; attempt <= 2; attempt++) {
+                // Set again for each attempt: the first stop report clears it,
+                // and a run that started again is still one that was stopped.
+                state.stopCommanded = true;
                 const stopped = waitFor(state, isStoppedFrame, T.stopWait);
                 await write(state, frameStop());
                 if (!(await stopped)) {

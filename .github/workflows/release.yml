@@ -18,6 +18,8 @@ jobs:
           node-version: 22
       - name: Validate manifest and plugin
         run: node scripts/check.mjs
+      - name: Run the offline tests
+        run: node scripts/check_plugin.mjs
       - name: Work out the release tag
         run: |
           version=$(node -p "require('./xbloom-grinder.reaplugin/manifest.json').version")

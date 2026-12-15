@@ -14,3 +14,5 @@ jobs:
           node-version: 22
       - name: Validate manifest and plugin
         run: node scripts/check.mjs
+      - name: Run the offline tests
+        run: node scripts/check_plugin.mjs
