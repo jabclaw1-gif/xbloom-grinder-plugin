@@ -122,7 +122,7 @@ answer (`finished`):
 | Page says | `finished` | When |
 |---|---|---|
 | Grinding done | `done` | the grinder was grinding and stopped without the plugin sending a stop |
-| Grinding done · hopper empty | `empty` | the grinder reported that the beans ran out |
+| Grinding done · hopper empty | `empty` | the grinder gave its "no beans" report, as it does 30 seconds into a run with an empty hopper |
 | Stopped | `stopped` | the plugin sent a stop |
 | Stopped after 60 s · check the hopper | `limit` | the run passed the time limit and the plugin stopped it |
 
@@ -131,9 +131,12 @@ the grinder reports it the same way as a run it ended by itself.
 
 ## Time limit
 
-The grinder ends a run when it notices the beans run out. Started with an
-**empty hopper** it was seen to keep running until someone stopped it. From
-1.2.5 the plugin stops a run that is still going after a set time.
+The grinder ends its runs by itself. With beans it stops when they have gone
+through. Started with an **empty hopper** it runs for 30 seconds, then reports
+"no beans" and stops (recorded on a physical grinder, see
+[Verified](#verified)). The time limit is a backstop for a run that does
+neither: from 1.2.5 the plugin stops a run that is still going after a set
+time.
 
 - The plugin setting **Stop after (seconds)** sets the limit. It is **60** by
   default. **0** switches it off; other values are kept between 5 and 600.
@@ -152,8 +155,10 @@ The grinder ends a run when it notices the beans run out. Started with an
 
 The plugin keeps what it and the grinder said to each other during the last
 four runs: every frame in both directions, with its time, plus a count of each
-kind of frame. It is there to find out what the grinder sends when it runs
-empty, so that such a run can be stopped sooner than the time limit.
+kind of frame. It was added to find out what the grinder sends when it runs
+empty. The answer, from a physical grinder: while it grinds it sends only its
+heartbeats, the same with and without beans, so an empty run cannot be told
+from a normal one before the grinder's own "no beans" report.
 
 - On the control page, **Run log** shows it as text, and **Copy the log**
   copies it.
@@ -249,8 +254,10 @@ release.
   control page: start, stop, and the "Grinding done" and "Stopped" messages
   (1.2.3).
 - **On a physical xBloom Studio**, from a run log its owner sent (1.2.5): the
-  run log itself, and two runs that the grinder ended by itself, one of them
-  with its empty-hopper report 30 seconds after grinding began.
+  run log itself, and two runs at grind 50, 60 rpm that the grinder ended by
+  itself. With an empty hopper it gave its "no beans" report 30.2 s after
+  grinding began and the page read "hopper empty". With beans it stopped
+  after grinding for 35.7 s.
 - **In Decaid's simulator with the mock grinder**: the control page end to
   end, including the Mock button appearing and disappearing with the setting
   (1.2.4); a mock run stopped by a 5 second limit, 5.0 s after grinding
@@ -264,9 +271,10 @@ tested against frames copied from that log.
 
 Known limits, from testing on the grinder:
 
-- Started with an empty hopper, the grinder keeps running; it does not stop by
-  itself. From 1.2.5 the plugin stops it at the [time limit](#time-limit),
-  which until then means up to a minute of running empty.
+- Started with an empty hopper, the grinder runs empty for 30 seconds before
+  it stops itself. The plugin cannot shorten that: nothing the grinder sends
+  in that time differs from a normal run, and a normal dose grinds for longer
+  than 30 seconds, so a shorter [time limit](#time-limit) would cut it short.
 - A stop with the knob reads as "Grinding done", not "Stopped".
 - Starting a grinder that has gone to sleep has not been tested on hardware.
 
