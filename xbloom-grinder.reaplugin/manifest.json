@@ -2,8 +2,8 @@
   "id": "xbloom-grinder.reaplugin",
   "author": "tadelv",
   "name": "xBloom Studio Grinder",
-  "description": "BLE grinder driver for the xBloom Studio: grind size, RPM, start/stop. 1.2.x is an unofficial test build of start/stop.",
-  "version": "1.2.3",
+  "description": "BLE grinder driver for the xBloom Studio: grind size, RPM, start/stop. Unofficial build; start/stop is tested on a physical grinder.",
+  "version": "1.2.4",
   "apiVersion": 1,
   "permissions": [
     "transport.ble",
@@ -56,7 +56,7 @@
     "MockGrinder": {
       "type": "boolean",
       "label": "Mock grinder",
-      "description": "Simulate a connected xBloom grinder without hardware. For development: the dashboard surfaces and the control overlay work, but Decaid's own grinder device stays disconnected.",
+      "description": "For development. Shows a Mock button on the grinder's control page and simulates a connected xBloom grinder without hardware: the dashboard surfaces and the control overlay work, but Decaid's own grinder device stays disconnected.",
       "default": false,
       "secure": false
     }

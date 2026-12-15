@@ -115,6 +115,9 @@ function createPlugin(host) {
   const MOCK_KEY = "mock";
   const MOCK_DEVICE_ID = "xbloom-mock";
   let mockOn = false;
+  // The plugin's "Mock grinder" setting, read at load. It decides whether the
+  // control page offers its Mock button at all.
+  let mockSetting = false;
   let mockSession = null;
   let mockDriver = null;
   let realDriver = null;
@@ -422,7 +425,7 @@ function createPlugin(host) {
       "<div class=\"row\"><button id=\"start\">Start grinding</button>" +
       "<button id=\"stop\" class=\"ghost\">Stop</button></div>" +
       "<div class=\"row\"><button id=\"connect\" class=\"ghost\">Connect</button>" +
-      "<button id=\"mock\" class=\"ghost\">Mock off</button></div>" +
+      "<button id=\"mock\" class=\"ghost\" hidden>Mock off</button></div>" +
       "<div class=\"row\"><button id=\"close\" class=\"ghost\">Close</button><span id=\"note\"></span></div>" +
       "</div><script>" +
       "(function(){" +
@@ -447,6 +450,7 @@ function createPlugin(host) {
       "$('connect').disabled=!deviceId;" +
       "$('start').disabled=starting||!(view&&view.connected);" +
       "$('stop').disabled=!(view&&view.connected);" +
+      "$('mock').hidden=!(view&&view.mockAvailable);" +
       "$('mock').textContent=(view&&view.mock)?'Mock on':'Mock off';}" +
       "function load(){return fetch('state').then(function(response){" +
       "return response.ok?response.json():null;}).then(function(body){" +
@@ -548,7 +552,11 @@ function createPlugin(host) {
       finished: live.finished,
       setting: String(live.grind),
       rpm: live.rpm,
-      mock: mockOn
+      mock: mockOn,
+      // Whether the control page shows its Mock button: with the plugin's
+      // "Mock grinder" setting on, and while a mock is running so that it can
+      // always be switched off.
+      mockAvailable: mockSetting || mockOn
     };
   }
 
@@ -954,6 +962,7 @@ function createPlugin(host) {
     id: "xbloom-grinder.reaplugin",
 
     onLoad(settings) {
+      mockSetting = !!(settings && settings.MockGrinder);
       driverFactory = {
         create(device) {
           const deviceId =
