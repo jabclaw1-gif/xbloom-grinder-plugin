@@ -112,17 +112,55 @@ answer (`finished`):
 | Grinding done | `done` | the grinder was grinding and stopped without the plugin sending a stop |
 | Grinding done · hopper empty | `empty` | the grinder reported that the beans ran out |
 | Stopped | `stopped` | the plugin sent a stop |
+| Stopped after 60 s · check the hopper | `limit` | the run passed the time limit and the plugin stopped it |
 
 A run stopped with the knob on the grinder reads as "Grinding done", because
 the grinder reports it the same way as a run it ended by itself.
+
+## Time limit
+
+The grinder ends a run when it notices the beans run out. Started with an
+**empty hopper** it was seen to keep running until someone stopped it. From
+1.2.5 the plugin stops a run that is still going after a set time.
+
+- The plugin setting **Stop after (seconds)** sets the limit. It is **60** by
+  default. **0** switches it off; other values are kept between 5 and 600.
+  Set it longer than your longest normal grind, or a full dose will be cut
+  short.
+- It counts from when grinding begins, and covers every run the plugin can
+  see: started from the page, from Decaid, or with the knob on the grinder.
+- When it stops a run, the page says "Stopped after 60 s · check the hopper",
+  and says so again the next time the page is opened.
+- If the grinder does not confirm the stop, the plugin tries again every few
+  seconds, five times in all.
+- It needs the Bluetooth link. If the link drops during a run, the plugin
+  cannot stop the grinder; use the knob.
+
+## Run log
+
+The plugin keeps what it and the grinder said to each other during the last
+four runs: every frame in both directions, with its time, plus a count of each
+kind of frame. It is there to find out what the grinder sends when it runs
+empty, so that such a run can be stopped sooner than the time limit.
+
+- On the control page, **Run log** shows it as text, and **Copy the log**
+  copies it.
+- From another computer on the same network, open
+  `http://<tablet address>:8080/api/v1/plugins/xbloom-grinder.reaplugin/recording`
+  (add `?format=json` for JSON).
+
+The log is kept in memory only: it is lost when the plugin reloads or Decaid
+restarts, so read it before changing a plugin setting. It holds Bluetooth
+frames and times, nothing else.
 
 ## Control page
 
 The plugin serves its own page (`ui`), which the Streamline skin opens over the
 dashboard from its Grinder button. It shows the grinder's state, takes a
-grind and an RPM, and has **Start grinding**, **Stop**, **Connect** and
-**Close**. Start sends the values on the page with the request, so what is
-shown is what is ground.
+grind and an RPM, and has **Start grinding**, **Stop**, **Connect**,
+**Run log** and **Close**. Start sends the values on the page with the
+request, so what is shown is what is ground. A run that is already going when
+the page opens is followed too.
 
 **Connect** asks Decaid to connect or disconnect the paired grinder
 (`PUT /api/v1/devices/connect` and `disconnect`), so a dropped grinder can be
@@ -157,8 +195,9 @@ If a mock is still running when the setting is turned off, the button stays
 until the mock is switched off.
 
 The simulated grinder answers the real protocol frames (a START moves the
-burr, reaches the target, grinds for a few seconds and then runs out of
-beans), so the plugin's own logic runs unchanged. The page and the dashboard
+burr, reaches the target, grinds for 8 seconds and then runs out of
+beans), so the plugin's own logic runs unchanged. The time limit applies to it
+as well: with a limit under 8 seconds the mock run is stopped by the limit. The page and the dashboard
 mark it `MOCK`. Decaid's own grinder device stays disconnected while it is on.
 
 ## Defaults per grinder
@@ -177,13 +216,15 @@ node scripts/check_plugin.mjs
 ```
 
 Both run offline: no Decaid, no hardware, no dependencies. The first validates
-the manifest and checks that `plugin.js` parses. The second is the original
+the manifest, checks that `plugin.js` parses and that it carries the
+manifest's version. The second is the original
 project's suite, adapted to this build: it loads `plugin.js` against a fake
 grinder and checks the frames it writes, the reported states, the defaults
 form, the dashboard surfaces and the control page. For this build it also
 covers start and stop (including a grinder that does not answer, and a STOP
-that is ignored), the three ways a run ends, waking a sleeping grinder, and
-the hidden Mock button. GitHub runs both on every push and before every
+that is ignored), the ways a run ends, waking a sleeping grinder, the hidden
+Mock button, the time limit (including a grinder that never confirms the
+stop) and the run log. GitHub runs both on every push and before every
 release.
 
 ## Verified
@@ -193,13 +234,18 @@ release.
   (1.2.3).
 - **In Decaid's simulator with the mock grinder**: the control page end to
   end, including the Mock button appearing and disappearing with the setting
-  (1.2.4).
+  (1.2.4); a mock run stopped by a 5 second limit, 5.0 s after grinding
+  began, with the page's message and the run log, in the Streamline skin
+  (1.2.5).
 - **Offline**: everything in [Tests](#tests).
+
+Not yet tried on a physical grinder: the time limit and the run log (1.2.5).
 
 Known limits, from testing on the grinder:
 
 - Started with an empty hopper, the grinder keeps running; it does not stop by
-  itself. Stop it from the page or with the knob.
+  itself. From 1.2.5 the plugin stops it at the [time limit](#time-limit),
+  which until then means up to a minute of running empty.
 - A stop with the knob reads as "Grinding done", not "Stopped".
 - Starting a grinder that has gone to sleep has not been tested on hardware.
 
@@ -252,4 +298,4 @@ grinding and stopped without being told to, as it does when the beans run out,
 or "Stopped" when a stop was sent. 1.2.4 hides the control page's Mock button
 unless the plugin's Mock grinder setting is on, fixes a run that needed a
 second STOP reading as "Grinding done", and adapts the original's offline
-tests to this build.
+tests to this build. 1.2.5 adds the time limit on a run and the run log.

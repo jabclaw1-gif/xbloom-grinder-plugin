@@ -4,7 +4,8 @@
 // hardware, no dependencies.
 //
 // Adapted from tadelv/decaid-xbloom-grinder's suite for this build, which adds
-// start/stop, how a run ended, and a Mock button that is hidden by default.
+// start/stop, how a run ended, a Mock button that is hidden by default, a time
+// limit on a run, and the run log.
 //
 // It also checks the Streamline dashboard surfaces: the `skin` answer, the
 // `ui` overlay page (through a stub DOM, so its messages and REST sequencing
@@ -19,7 +20,15 @@ import assert from "node:assert/strict";
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const source = readFileSync(join(root, "xbloom-grinder.reaplugin/plugin.js"), "utf8");
 
-const createPlugin = new Function(source + "; return createPlugin;")();
+const definePlugin = new Function(source + "; return createPlugin;")();
+// Every plugin made here is unloaded at the end, so that a run a test left
+// going does not keep its time limit waiting.
+const everyPlugin = [];
+const createPlugin = (pluginHost) => {
+  const made = definePlugin(pluginHost);
+  everyPlugin.push(made);
+  return made;
+};
 
 const SERVICE = "0000e0ff-3c17-d293-8e48-14fe2e4da212";
 const writes = [];
@@ -918,13 +927,15 @@ assert.deepEqual(bad.assigned, ["/"], "a non-http returnTo is not followed");
 // --- Start, stop and how a run ended (this build) --------------------------
 
 // A plugin of its own, with the short waits, and the calls a test needs.
-async function loadPlugin(settings, stored = {}) {
+// `timing` changes single waits; `logs` collects what the plugin logs.
+async function loadPlugin(settings, stored = {}, timing = {}) {
   let p = null;
   let boundFactory = null;
+  const logs = [];
   const kept = new Map(Object.entries(stored));
   const pluginHost = {
-    xbloomTiming: FAST,
-    log: () => {},
+    xbloomTiming: Object.assign({}, FAST, timing),
+    log: (line) => logs.push(String(line)),
     emit: () => {},
     storage: (cmd) => {
       if (cmd.type === "read") {
@@ -941,12 +952,14 @@ async function loadPlugin(settings, stored = {}) {
   };
   p = createPlugin(pluginHost);
   await p.onLoad(settings);
-  const call = (endpoint, body, method = "POST") =>
+  const call = (endpoint, body, method = "POST", query = {}) =>
     p.__httpRequestHandler({
-      requestId: endpoint, endpoint, method, headers: {}, body, query: {},
+      requestId: endpoint, endpoint, method, headers: {}, body, query,
     });
   const state = async () => JSON.parse((await call("state", undefined, "GET")).body);
-  return { plugin: p, create: (device) => boundFactory.create(device), call, state };
+  const runLog = async () =>
+    JSON.parse((await call("recording", undefined, "GET", { format: "json" })).body);
+  return { plugin: p, create: (device) => boundFactory.create(device), call, state, runLog, logs };
 }
 
 const cmdOf = (hex) => parseInt(hex.slice(8, 10) + hex.slice(6, 8), 16);
@@ -1013,15 +1026,15 @@ const until = async (test, what) => {
 };
 
 // A connected grinder, running: started from the page's endpoint and grinding.
-async function connected(behaviour) {
-  const t = await loadPlugin();
+async function connected(behaviour, settings, timing) {
+  const t = await loadPlugin(settings, {}, timing);
   const grinder = makeGrinder(behaviour);
   const driver = t.create({ id: "grinder-1", name: "XBLOOM" });
   await driver.connect(grinder.session);
   return Object.assign(t, { grinder, driver });
 }
-async function grinding(behaviour) {
-  const t = await connected(behaviour);
+async function grinding(behaviour, settings, timing) {
+  const t = await connected(behaviour, settings, timing);
   const started = await t.call("start", { setting: 42, rpm: 90 });
   assert.equal(started.status, 200, "start accepted");
   await until(async () => (await t.state()).state === "grinding", "grinding");
@@ -1257,5 +1270,404 @@ for (const [finished, text] of [
   assert.equal((await t.state()).finished, "empty", "the mock run ends with the hopper empty");
   await t.call("mock", { on: false });
 }
+
+// --- Time limit: a run that does not end is stopped -------------------------
+
+// One "second" of the limit lasts 4 ms here, so a 5 s limit is 20 ms.
+const QUICK = { second: 4, limitRetry: 20, recordTail: 15 };
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// The setting: 60 s when absent, off at 0, otherwise kept between 5 and 600.
+for (const [setting, seconds] of [
+  [undefined, 60], [null, 60], ["", 60], ["abc", 60], [60, 60], ["45", 45],
+  [0, 0], [-3, 0], [1, 5], [4.4, 5], [30.6, 31], [601, 600], [100000, 600],
+]) {
+  const t = await loadPlugin(setting === undefined ? undefined : { StopAfterSeconds: setting });
+  assert.equal((await t.state()).stopAfter, seconds, "limit for the setting " + String(setting));
+}
+{
+  const manifest = JSON.parse(
+    readFileSync(join(root, "xbloom-grinder.reaplugin/manifest.json"), "utf8"),
+  );
+  assert.equal(manifest.settings.StopAfterSeconds.default, 60, "the manifest's default is 60 s");
+  assert.equal(manifest.settings.StopAfterSeconds.type, "number", "and it is a number");
+  assert.ok(manifest.api.some((entry) => entry.id === "recording"), "the run log is an endpoint");
+  assert.match(source, new RegExp('VERSION = "' + manifest.version.replace(/\./g, "\\.") + '"'),
+    "plugin.js carries the manifest's version");
+}
+
+// A run that never ends by itself (the empty hopper) is stopped at the limit.
+{
+  const t = await grinding({}, { StopAfterSeconds: 5 }, QUICK);
+  const before = t.grinder.writes.length;
+  assert.equal((await t.state()).finished, null, "the run is going");
+  await until(async () => (await t.state()).state === "idle", "the limit stopping the run");
+  assert.equal(t.grinder.cmds(before).filter((cmd) => cmd === 0x0db1).length, 1, "one STOP sent");
+  const view = await t.state();
+  assert.equal(view.finished, "limit", "the ending names the time limit");
+  assert.equal(view.stopAfter, 5, "and the state carries the limit");
+  assert.ok(t.logs.some((line) => /still running after 5 s/.test(line)), "and it is logged");
+  // The next run starts clean and gets its own limit. (The pause lets the
+  // stop finish checking that the grinder stayed stopped.)
+  await pause(50);
+  const again = await t.call("start", { setting: 42, rpm: 90 });
+  assert.equal(again.status, 200, "the grinder starts again afterwards");
+  assert.equal((await t.state()).finished, null, "a new run clears the ending");
+  await until(async () => (await t.state()).finished === "limit", "the second run's limit");
+}
+
+// A run that ends by itself before the limit is not touched.
+{
+  const t = await grinding({}, { StopAfterSeconds: 5 }, QUICK);
+  const before = t.grinder.writes.length;
+  t.grinder.send(0x9e3b);
+  assert.equal((await t.state()).finished, "done", "it ended by itself");
+  await pause(60);
+  assert.deepEqual(t.grinder.cmds(before), [], "no STOP is sent after a run that ended");
+  assert.equal((await t.state()).finished, "done", "and the ending stays");
+}
+
+// A run stopped from the page before the limit is "stopped", and stays so.
+{
+  const t = await grinding({}, { StopAfterSeconds: 30 }, QUICK);
+  assert.equal((await t.call("stop")).status, 200, "stop accepted");
+  const before = t.grinder.writes.length;
+  await pause(180);
+  assert.deepEqual(t.grinder.cmds(before), [], "the limit does nothing after a stop");
+  assert.equal((await t.state()).finished, "stopped", "a stop from the page reads stopped");
+}
+
+// With the limit off, nothing stops the run.
+{
+  const t = await grinding({}, { StopAfterSeconds: 0 }, QUICK);
+  const before = t.grinder.writes.length;
+  await pause(120);
+  assert.deepEqual(t.grinder.cmds(before), [], "no STOP with the limit off");
+  assert.equal((await t.state()).state, "grinding", "the run goes on");
+}
+
+// The limit counts from when grinding begins, not from the burr's travel.
+{
+  const t = await connected({}, { StopAfterSeconds: 10 }, QUICK); // 40 ms
+  t.grinder.send(0x9e39, [42, 0, 0, 0]);
+  assert.equal((await t.state()).state, "busy", "the burr is moving");
+  await pause(25);
+  t.grinder.send(0x9e4e, [42, 0, 0, 0]);
+  await pause(25);
+  assert.equal((await t.state()).state, "grinding", "50 ms after the first movement it still grinds");
+  await until(async () => (await t.state()).finished === "limit", "the limit, from grinding");
+}
+
+// A run started with the knob (movement nobody here asked for) is limited too,
+// and so is one that moves but never reports grinding.
+{
+  const t = await connected({}, { StopAfterSeconds: 5 }, QUICK);
+  t.grinder.send(0x9e3a);
+  assert.equal((await t.state()).state, "grinding", "the knob started it");
+  await until(async () => (await t.state()).finished === "limit", "a knob run's limit");
+
+  // (The pause lets that stop finish checking that the grinder stayed stopped,
+  // so that it is this run's own limit that ends it.)
+  await pause(50);
+  const before = t.grinder.writes.length;
+  t.grinder.send(0x9e39, [42, 0, 0, 0]);
+  assert.equal((await t.state()).state, "busy", "moving, never grinding");
+  await pause(10);
+  assert.deepEqual(t.grinder.cmds(before), [], "not stopped before its limit");
+  await until(async () => (await t.state()).state === "idle", "a stuck move's limit");
+  assert.equal((await t.state()).finished, "limit", "it is the limit that ended it");
+}
+
+// A grinder already grinding when the tablet connects (the plugin was
+// reloaded mid-run) is picked up by its status report and limited.
+{
+  const t = await connected({}, { StopAfterSeconds: 5 }, QUICK);
+  t.grinder.send(0x1f57, [0x22, 0, 0, 0]);
+  assert.equal((await t.state()).state, "grinding", "status says grinding");
+  await until(async () => (await t.state()).finished === "limit", "the limit after a reconnect");
+}
+
+// The grinder ignores the first STOP: the limit's stop is sent again.
+{
+  const t = await grinding({ stop: "silent" }, { StopAfterSeconds: 5 }, QUICK);
+  const before = t.grinder.writes.length;
+  await until(
+    async () => t.grinder.cmds(before).filter((cmd) => cmd === 0x0db1).length >= 1,
+    "the first STOP",
+  );
+  t.grinder.stop = "report";
+  await until(async () => (await t.state()).state === "idle", "the repeated STOP");
+  assert.equal((await t.state()).finished, "limit", "still the time limit's ending");
+}
+
+// It never confirms a stop: the plugin tries five times, then leaves it, and
+// the state goes on saying that it runs.
+{
+  const t = await grinding({ stop: "silent" }, { StopAfterSeconds: 5 },
+    Object.assign({}, QUICK, { stopWait: 10, limitRetry: 10 }));
+  const before = t.grinder.writes.length;
+  await until(
+    async () => t.logs.some((line) => /did not stop after 5 tries/.test(line)),
+    "the plugin giving up",
+  );
+  const stops = t.grinder.cmds(before).filter((cmd) => cmd === 0x0db1).length;
+  assert.equal(stops, 10, "five tries of two STOPs each");
+  await pause(80);
+  assert.equal(t.grinder.cmds(before).filter((cmd) => cmd === 0x0db1).length, stops,
+    "and no more after that");
+  const view = await t.state();
+  assert.equal(view.state, "grinding", "the state does not claim a stop");
+  assert.equal(view.finished, null, "nor an ending");
+}
+
+// A lost link ends the limit: nothing is written to a grinder that is gone.
+{
+  const t = await grinding({}, { StopAfterSeconds: 5 }, QUICK);
+  const before = t.grinder.writes.length;
+  t.driver.disconnect();
+  await pause(60);
+  assert.deepEqual(t.grinder.cmds(before), [], "no STOP after a disconnect");
+}
+
+// Unloading the plugin ends it too.
+{
+  const t = await grinding({}, { StopAfterSeconds: 5 }, QUICK);
+  const before = t.grinder.writes.length;
+  t.plugin.onUnload();
+  await pause(60);
+  assert.deepEqual(t.grinder.cmds(before), [], "no STOP after the plugin unloads");
+}
+
+// The mock grinder is limited like a real one.
+{
+  const t = await loadPlugin({ StopAfterSeconds: 5 }, {},
+    Object.assign({}, QUICK, { mockGrind: 2000 }));
+  await t.call("mock", { on: true });
+  assert.equal((await t.call("start", { setting: 42, rpm: 90 })).status, 200, "the mock starts");
+  await until(async () => (await t.state()).finished === "limit", "the mock run's limit");
+  await t.call("mock", { on: false });
+}
+
+// The page says so, and gives the limit; it also follows a run that was
+// already going when it opened, and reports a limit stop it did not watch.
+{
+  const page = openPage(uiPage.body, "?embed=1&theme=dark", overlayUrl, {
+    finished: "limit", stopAfter: 60,
+  });
+  for (let i = 0; i < 5; i++) await flush();
+  assert.equal(page.elementFor("note").textContent, "Stopped after 60 s \u00b7 check the hopper",
+    "a limit stop is reported when the page opens");
+  page.elementFor("start").click();
+  for (let i = 0; i < 5; i++) await flush();
+  assert.equal(page.elementFor("note").textContent, "Stopped after 60 s \u00b7 check the hopper",
+    "and after a run the page watched");
+
+  for (const finished of ["done", "empty", "stopped"]) {
+    const quiet = openPage(uiPage.body, "?embed=1&theme=dark", overlayUrl, { finished });
+    for (let i = 0; i < 5; i++) await flush();
+    assert.equal(quiet.elementFor("note").textContent, "", "no note on opening for " + finished);
+  }
+
+  const running = { state: "grinding", finished: null, stopAfter: 60 };
+  const watcher = openPage(uiPage.body, "?embed=1&theme=dark", overlayUrl, running);
+  for (let i = 0; i < 5; i++) await flush();
+  assert.match(watcher.elementFor("state").textContent, /grinding/, "the page shows the run");
+  running.state = "idle";
+  running.finished = "limit";
+  await until(
+    async () => watcher.elementFor("note").textContent !== "",
+    "the page noticing the run end",
+  );
+  assert.equal(watcher.elementFor("note").textContent,
+    "Stopped after 60 s \u00b7 check the hopper", "a run it did not start is reported too");
+}
+
+// --- Run log -----------------------------------------------------------------
+
+const frameCmds = (run) => run.frames.concat(run.lastFrames).map((f) => f.dir + cmdOf(f.hex).toString(16));
+
+// Nothing recorded yet.
+{
+  const t = await loadPlugin(undefined, {}, QUICK);
+  const empty = await t.call("recording", undefined, "GET");
+  assert.equal(empty.status, 200, "the run log answers");
+  assert.match(empty.headers["Content-Type"], /^text\/plain/, "as plain text");
+  assert.match(empty.body, /No run has been recorded/, "and says when there is none");
+  assert.match(empty.body, /plugin 1\.2\.5/, "with the plugin's version");
+  assert.equal((await t.call("recording", {}, "POST")).status, 405, "the run log needs GET");
+  assert.deepEqual((await t.runLog()).runs, [], "no runs as JSON either");
+}
+
+// A run from the page: the set and START that began it, what the grinder
+// answered, and how it ended, with frames that follow the ending.
+{
+  const t = await grinding({}, { StopAfterSeconds: 0 }, QUICK);
+  let log = await t.runLog();
+  assert.equal(log.runs.length, 1, "the run in progress is in the log");
+  assert.equal(log.runs[0].ended, null, "and not ended");
+  assert.match((await t.call("recording", undefined, "GET")).body, /== still running/, "text says so");
+
+  t.grinder.send(0x9e4b, [1, 2, 3, 4]); // a heartbeat: ignored by the driver, kept here
+  t.grinder.send(0x9e3b);
+  t.grinder.send(0x9e45); // the empty report, after the stop report
+  log = await t.runLog();
+  const run = log.runs[0];
+  assert.equal(run.by, "tablet", "started from the tablet");
+  assert.equal(run.grind, 42, "with its grind");
+  assert.equal(run.rpm, 90, "and rpm");
+  assert.equal(run.mock, false, "on a real grinder");
+  const seen = frameCmds(run);
+  for (const wanted of [">1f46", ">dac", "<dac", "<9e39", "<9e4e", "<9e4b", "<9e3b", "<9e45"]) {
+    assert.ok(seen.includes(wanted), "the log has " + wanted);
+  }
+  assert.ok(seen.indexOf(">1f46") < seen.indexOf(">dac"), "in the order they happened");
+  assert.ok(seen.indexOf("<9e3b") < seen.indexOf("<9e45"), "frames after the ending belong to the run");
+  assert.ok(run.frames.every((f, i) => i === 0 || f.t >= run.frames[i - 1].t), "times go up");
+  const heartbeat = run.frames.find((f) => cmdOf(f.hex) === 0x9e4b);
+  assert.match(heartbeat.hex, /^5802014b9e/, "the whole frame is kept");
+  assert.equal(run.summary["< 9e4b"].count, 1, "the summary counts each kind of frame");
+  assert.deepEqual(run.summary["< 9e4b"].payloads, { "01020304": 1 }, "with its payloads");
+  assert.equal(run.ended, "done", "the ending at the stop report");
+
+  const text = (await t.call("recording", undefined, "GET")).body;
+  assert.match(text, /== Run 1: started \S+ by the tablet, grind 42, rpm 90, limit off/, "text header");
+  assert.match(text, /== ended after \d+\.\d s: the grinder stopped by itself/, "text ending");
+  assert.match(text, /\n +-?\d+\.\d{3} > 0dac 580101ac0d/, "a written frame as a line");
+  assert.match(text, /\n +\d+\.\d{3} < 9e4b 5802014b9e/, "a notified frame as a line");
+  assert.match(text, /-- summary of run 1/, "and the summary");
+  assert.match(text, /< 9e4b x1 .* 01020304 x1/, "with the heartbeat's payload");
+
+  // After the tail, later frames are no longer part of it.
+  await pause(40);
+  t.grinder.send(0x9e4a, [9, 9, 9, 9]);
+  log = await t.runLog();
+  assert.equal(log.runs.length, 1, "still one run");
+  assert.ok(!frameCmds(log.runs[0]).includes("<9e4a"), "a frame long after the run is not in it");
+}
+
+// Each ending is named, and a run started with the knob says so. The frames
+// from just before a run are kept with it.
+{
+  const t = await connected({}, { StopAfterSeconds: 5 }, QUICK);
+  t.grinder.send(0x9e4a, [7, 0, 0, 0]); // before the run
+  t.grinder.send(0x9e3a);
+  await until(async () => (await t.state()).finished === "limit", "the limit");
+  let log = await t.runLog();
+  assert.equal(log.runs[0].by, "grinder", "a knob start is marked");
+  assert.equal(log.runs[0].ended, "limit", "a limit ending is recorded");
+  assert.equal(log.runs[0].limitSeconds, 5, "with the limit in force");
+  assert.ok(frameCmds(log.runs[0]).includes("<9e4a"), "the frame before the run is kept");
+  assert.ok(log.runs[0].frames[0].t <= 0, "at a time before the start");
+  assert.ok(frameCmds(log.runs[0]).includes(">db1"), "and the plugin's STOP is in it");
+  assert.match((await t.call("recording", undefined, "GET")).body,
+    /stopped by the plugin's time limit/, "the text names the limit");
+
+  // A second run, stopped from the page; then one that ends with an empty hopper.
+  await pause(50);
+  await t.call("start", { setting: 30, rpm: 60 });
+  await until(async () => (await t.state()).state === "grinding", "grinding");
+  await t.call("stop");
+  await pause(50);
+  await t.call("start", { setting: 31, rpm: 70 });
+  await until(async () => (await t.state()).state === "grinding", "grinding");
+  t.grinder.send(0x9e45);
+  log = await t.runLog();
+  assert.deepEqual(log.runs.map((run) => run.ended), ["limit", "stopped", "empty"], "three endings");
+  assert.deepEqual(log.runs.map((run) => run.number), [1, 2, 3], "numbered in order");
+  assert.deepEqual(log.runs.map((run) => run.grind), [50, 30, 31], "each with its grind");
+
+  // A link that goes away ends the recording as well.
+  await pause(50);
+  await t.call("start", { setting: 32, rpm: 70 });
+  t.driver.disconnect();
+  log = await t.runLog();
+  assert.equal(log.runs.at(-1).ended, "disconnected", "a lost link is an ending");
+}
+
+// A start the grinder never answers is recorded with its reason. (The limit
+// is off: at this test's pace it would end before the two START attempts do.)
+{
+  const t = await connected({ start: "silent" }, { StopAfterSeconds: 0 }, QUICK);
+  assert.equal((await t.call("start", { setting: 42, rpm: 90 })).status, 503, "the start fails");
+  const run = (await t.runLog()).runs[0];
+  assert.match(run.ended, /^the start failed: The grinder did not answer START/, "with the reason");
+  assert.equal(frameCmds(run).filter((cmd) => cmd === ">dac").length, 2, "and both STARTs");
+}
+{
+  const t = await connected({ start: "ack" }, { StopAfterSeconds: 0 }, QUICK);
+  assert.equal((await t.call("start", { setting: 42, rpm: 90 })).status, 503, "the start fails");
+  assert.match((await t.runLog()).runs[0].ended,
+    /^the start failed: The grinder acknowledged START/, "an acknowledged start names its reason");
+}
+
+// Only the last four runs are kept.
+{
+  const t = await connected({}, { StopAfterSeconds: 0 }, QUICK);
+  for (let i = 0; i < 6; i++) {
+    t.grinder.send(0x9e3a);
+    t.grinder.send(0x9e3b);
+  }
+  const log = await t.runLog();
+  assert.deepEqual(log.runs.map((run) => run.number), [3, 4, 5, 6], "the last four runs");
+}
+
+// A long run keeps its beginning and its end; the summary counts everything.
+{
+  const t = await connected({}, { StopAfterSeconds: 0 }, QUICK);
+  t.grinder.send(0x9e3a);
+  for (let i = 0; i < 700; i++) t.grinder.send(0x9e4b, [i % 10, 0, 0, 0]);
+  t.grinder.send(0x9e3b);
+  const run = (await t.runLog()).runs[0];
+  assert.equal(run.frames.length, 560, "the first 560 frames");
+  assert.equal(run.lastFrames.length, 40, "and the last 40");
+  // 702 frames of the run, and the handshake and its answer from just before.
+  assert.equal(run.frames.length + run.leftOut + run.lastFrames.length, 704, "nothing uncounted");
+  assert.equal(cmdOf(run.lastFrames.at(-1).hex), 0x9e3b, "the ending is among the last");
+  const kind = run.summary["< 9e4b"];
+  assert.equal(kind.count, 700, "the summary counts every heartbeat");
+  assert.equal(Object.keys(kind.payloads).length, 6, "lists six payloads");
+  assert.equal(kind.others, 700 - 6 * 70, "and counts the rest");
+  const text = (await t.call("recording", undefined, "GET")).body;
+  assert.match(text, /\.\.\. 104 frames left out here/, "the text says what is left out");
+  assert.match(text, /others x280/, "and the summary line has the rest");
+}
+
+// A notification that is not a frame is kept as it came, and breaks nothing.
+{
+  const t = await connected({}, { StopAfterSeconds: 0 }, QUICK);
+  t.grinder.send(0x9e3a);
+  t.grinder.notify("not base64 at all!");
+  t.grinder.notify(Buffer.from([1, 2, 3]).toString("base64"));
+  t.grinder.send(0x9e3b);
+  const run = (await t.runLog()).runs[0];
+  assert.ok(run.frames.some((f) => f.hex === null && f.raw === "not base64 at all!"), "kept as text");
+  assert.ok(run.frames.some((f) => f.hex === "010203"), "short bytes kept as hex");
+  assert.equal(run.summary["< ????"].count, 2, "both counted as unknown");
+  assert.match((await t.call("recording", undefined, "GET")).body, /\(not a frame\) not base64/, "in the text");
+  assert.equal(run.ended, "done", "and the run still ends");
+}
+
+// The page's Run log button shows the text and hides it again.
+{
+  const page = openPage(uiPage.body, "?embed=1&theme=dark", overlayUrl);
+  await flush();
+  const posted = page.posts.length;
+  page.elementFor("log").click();
+  for (let i = 0; i < 5; i++) await flush();
+  assert.ok(page.fetches.some((f) => f.url === "recording" && f.method === "GET"), "it reads the run log");
+  assert.equal(page.elementFor("logbox").hidden, false, "and shows it");
+  assert.equal(page.elementFor("log").textContent, "Hide log", "the button offers to hide it");
+  assert.ok(page.posts.slice(posted).some((m) => m.type === "streamline:size"), "the new size is reported");
+  page.elementFor("copy").click();
+  await flush();
+  assert.match(page.elementFor("note").textContent, /copied|Select the text/, "Copy answers");
+  page.elementFor("log").click();
+  await flush();
+  assert.equal(page.elementFor("logbox").hidden, true, "a second press hides it");
+  assert.match(uiPage.body, /<div id="logbox" hidden>/, "and it starts hidden");
+}
+
+// Nothing may be left waiting: every plugin made here is unloaded.
+for (const made of everyPlugin) made.onUnload();
 
 console.log("check_plugin: OK (BLE writes match the observed device behavior)");

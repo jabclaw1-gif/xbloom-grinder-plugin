@@ -3,7 +3,7 @@
   "author": "tadelv",
   "name": "xBloom Studio Grinder",
   "description": "BLE grinder driver for the xBloom Studio: grind size, RPM, start/stop. Unofficial build; start/stop is tested on a physical grinder.",
-  "version": "1.2.4",
+  "version": "1.2.5",
   "apiVersion": 1,
   "permissions": [
     "transport.ble",
@@ -53,6 +53,13 @@
     }
   ],
   "settings": {
+    "StopAfterSeconds": {
+      "type": "number",
+      "label": "Stop after (seconds)",
+      "description": "Safety limit. A run that is still grinding after this many seconds is stopped by the plugin, for example one started with an empty hopper, which the grinder does not end by itself. Set it longer than your longest normal grind. 0 switches the limit off; other values are kept between 5 and 600.",
+      "default": 60,
+      "secure": false
+    },
     "MockGrinder": {
       "type": "boolean",
       "label": "Mock grinder",
@@ -104,6 +111,11 @@
     },
     {
       "id": "mock",
+      "type": "http",
+      "data": {}
+    },
+    {
+      "id": "recording",
       "type": "http",
       "data": {}
     },

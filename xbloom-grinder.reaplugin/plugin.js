@@ -24,6 +24,7 @@ function createPlugin(host) {
   const DEFAULT_GRIND = 50;
   const DEFAULT_RPM = 60;
 
+  const VERSION = "1.2.5";
   const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
   // Heartbeats: never logged or acted on.
   const CMD_HEARTBEAT = [0x9e4b, 0x9e4a, 0x5015];
@@ -70,7 +71,10 @@ function createPlugin(host) {
     stopWait: 1500, // wait for the stop report after each STOP
     stopVerify: 700, // then check it did not start again
     mockMove: 600, // mock: burr travel
-    mockGrind: 8000 // mock: grinds this long, then runs out of beans
+    mockGrind: 8000, // mock: grinds this long, then runs out of beans
+    second: 1000, // one second of the "Stop after (seconds)" limit
+    limitRetry: 5000, // time limit: wait before trying the stop again
+    recordTail: 3000 // run log: keep listening this long after a run ends
   };
   if (host && host.xbloomTiming && typeof host.xbloomTiming === "object") {
     for (const key of Object.keys(T)) {
@@ -122,6 +126,269 @@ function createPlugin(host) {
   let mockDriver = null;
   let realDriver = null;
   let driverFactory = null;
+
+  // Time limit: a run still going after this many seconds is stopped by the
+  // plugin. The grinder ends a run when it notices the beans run out, but one
+  // started with an empty hopper was seen to run until someone stopped it.
+  // 0 switches the limit off. Read from the "Stop after (seconds)" setting.
+  const LIMIT_DEFAULT = 60;
+  const LIMIT_MIN = 5;
+  const LIMIT_MAX = 600;
+  const LIMIT_TRIES = 5;
+  let stopAfter = LIMIT_DEFAULT;
+
+  function parseLimit(raw) {
+    if (raw === undefined || raw === null || raw === "") return LIMIT_DEFAULT;
+    const value = Number(raw);
+    if (!Number.isFinite(value)) return LIMIT_DEFAULT;
+    if (value <= 0) return 0;
+    return Math.min(LIMIT_MAX, Math.max(LIMIT_MIN, Math.round(value)));
+  }
+
+  function clearLimit(state) {
+    if (state.limitTimer) {
+      clearTimeout(state.limitTimer);
+      state.limitTimer = null;
+    }
+  }
+
+  // Run log: the frames of the last few runs, both directions, kept in memory
+  // so that two runs can be compared afterwards (the `recording` endpoint and
+  // the control page's "Run log" show them). It exists to find out what the
+  // grinder sends when it runs empty. Heartbeats are kept too: nobody knows
+  // yet which frame carries the difference. A run keeps its first REC_HEAD
+  // frames and its last REC_TAIL; every frame is counted in the summary.
+  const REC_RUNS = 4;
+  const REC_HEAD = 560;
+  const REC_TAIL = 40;
+  const REC_PRE = 40; // frames kept from just before a run
+  const REC_PRE_MS = 10000;
+  const REC_PAYLOADS = 6; // distinct payloads listed per kind of frame
+  const recorder = { runs: [], current: null, owner: null, pre: [], timer: null, count: 0 };
+
+  function addToRun(run, entry) {
+    const framed = entry.hex && entry.hex.length >= 24 && entry.hex.slice(0, 2) === "58";
+    const cmd = framed ? entry.hex.slice(8, 10) + entry.hex.slice(6, 8) : "????";
+    const payload = framed ? entry.hex.slice(20, entry.hex.length - 4) : (entry.hex || "");
+    const key = entry.dir + " " + cmd;
+    const seconds = (entry.at - run.startedAt) / 1000;
+    let kind = run.summary[key];
+    if (!kind) {
+      kind = run.summary[key] = { count: 0, first: seconds, last: seconds, payloads: {}, listed: 0, others: 0 };
+    }
+    kind.count += 1;
+    kind.last = seconds;
+    if (kind.payloads[payload] !== undefined) kind.payloads[payload] += 1;
+    else if (kind.listed < REC_PAYLOADS) {
+      kind.payloads[payload] = 1;
+      kind.listed += 1;
+    } else kind.others += 1;
+
+    if (run.frames.length < REC_HEAD) run.frames.push(entry);
+    else {
+      run.tail.push(entry);
+      if (run.tail.length > REC_TAIL) {
+        run.tail.shift();
+        run.dropped += 1;
+      }
+    }
+  }
+
+  // dir is ">" (written to the grinder) or "<" (notified by it). `bytes` is
+  // null for a notification that did not decode; its text is kept instead.
+  function recordFrame(dir, bytes, raw) {
+    const entry = {
+      at: Date.now(),
+      dir: dir,
+      hex: bytes ? toHex(bytes) : null,
+      raw: bytes ? null : String(raw).slice(0, 120)
+    };
+    if (recorder.current) {
+      addToRun(recorder.current, entry);
+      return;
+    }
+    recorder.pre.push(entry);
+    if (recorder.pre.length > REC_PRE) recorder.pre.shift();
+  }
+
+  function closeRecording() {
+    if (recorder.timer) {
+      clearTimeout(recorder.timer);
+      recorder.timer = null;
+    }
+    const run = recorder.current;
+    if (!run) return;
+    recorder.current = null;
+    recorder.owner = null;
+    if (!run.ended) {
+      run.ended = "unknown";
+      run.endedAt = Date.now();
+    }
+    recorder.runs.push(run);
+    while (recorder.runs.length > REC_RUNS) recorder.runs.shift();
+  }
+
+  // `by` is "tablet" (the plugin sent START) or "grinder" (it reported
+  // movement nobody here asked for, as when it is started with its knob).
+  function beginRecording(owner, by, grind, rpm, mock) {
+    if (recorder.current) {
+      if (!recorder.current.ended) return;
+      closeRecording();
+    }
+    const now = Date.now();
+    recorder.count += 1;
+    const run = {
+      number: recorder.count,
+      startedAt: now,
+      by: by,
+      mock: !!mock,
+      grind: grind,
+      rpm: rpm,
+      limit: stopAfter,
+      ended: null,
+      endedAt: null,
+      frames: [],
+      tail: [],
+      dropped: 0,
+      summary: {}
+    };
+    for (const entry of recorder.pre.splice(0)) {
+      if (now - entry.at <= REC_PRE_MS) addToRun(run, entry);
+    }
+    recorder.current = run;
+    recorder.owner = owner;
+  }
+
+  // The run is over; frames that still arrive for a moment belong to it (the
+  // empty-hopper report can follow the stop report).
+  function endRecording(owner, how) {
+    const run = recorder.current;
+    if (!run || run.ended || recorder.owner !== owner) return;
+    run.ended = how;
+    run.endedAt = Date.now();
+    recorder.timer = setTimeout(closeRecording, T.recordTail);
+  }
+
+  const ENDINGS = {
+    done: "the grinder stopped by itself",
+    empty: "the grinder stopped by itself and reported an empty hopper",
+    stopped: "stopped by a STOP from the tablet, or it never got to grinding",
+    limit: "stopped by the plugin's time limit",
+    disconnected: "the link to the grinder went away",
+    unknown: "not known"
+  };
+
+  function recordedRuns() {
+    const runs = recorder.runs.slice();
+    if (recorder.current) runs.push(recorder.current);
+    return runs.slice(-REC_RUNS);
+  }
+
+  function pad(text, width) {
+    let out = String(text);
+    while (out.length < width) out = " " + out;
+    return out;
+  }
+
+  // One decimal, and never "-0.0".
+  function tenths(seconds) {
+    const text = seconds.toFixed(1);
+    return text === "-0.0" ? "0.0" : text;
+  }
+
+  function frameLine(run, entry) {
+    const seconds = pad(((entry.at - run.startedAt) / 1000).toFixed(3), 9);
+    if (!entry.hex) return seconds + " " + entry.dir + " ???? (not a frame) " + entry.raw;
+    const framed = entry.hex.length >= 24 && entry.hex.slice(0, 2) === "58";
+    const cmd = framed ? entry.hex.slice(8, 10) + entry.hex.slice(6, 8) : "????";
+    return seconds + " " + entry.dir + " " + cmd + " " + entry.hex;
+  }
+
+  // Plain text, so it can be copied into a message as it is.
+  function recordingText() {
+    const runs = recordedRuns();
+    const lines = [
+      "xBloom run log - plugin " + VERSION + " - written " + new Date().toISOString(),
+      "Time limit: " + (stopAfter > 0 ? stopAfter + " s" : "off") +
+        ". Runs kept: " + runs.length + " of the last " + REC_RUNS + ", newest last.",
+      "Times are seconds from the start of the run. > is tablet to grinder, < is grinder to tablet.",
+      "Each line: time, direction, command, whole frame in hex."
+    ];
+    if (runs.length === 0) lines.push("", "No run has been recorded since the plugin loaded.");
+    for (const run of runs) {
+      lines.push("");
+      lines.push("== Run " + run.number + (run.mock ? " (MOCK grinder)" : "") +
+        ": started " + new Date(run.startedAt).toISOString() +
+        " by the " + run.by + ", grind " + run.grind + ", rpm " + run.rpm +
+        ", limit " + (run.limit > 0 ? run.limit + " s" : "off"));
+      lines.push(run.ended
+        ? "== ended after " + ((run.endedAt - run.startedAt) / 1000).toFixed(1) + " s: " +
+          (ENDINGS[run.ended] || run.ended)
+        : "== still running");
+      for (const entry of run.frames) lines.push(frameLine(run, entry));
+      if (run.dropped > 0) {
+        lines.push("          ... " + run.dropped + " frames left out here; the summary counts them ...");
+      }
+      for (const entry of run.tail) lines.push(frameLine(run, entry));
+      lines.push("-- summary of run " + run.number +
+        ": direction, command, how many, first..last second, payloads");
+      for (const key of Object.keys(run.summary)) {
+        const kind = run.summary[key];
+        const payloads = Object.keys(kind.payloads).map(function (payload) {
+          return (payload === "" ? "(none)" : payload) + " x" + kind.payloads[payload];
+        });
+        if (kind.others > 0) payloads.push("others x" + kind.others);
+        lines.push("   " + key + " x" + kind.count + "  " + tenths(kind.first) + ".." +
+          tenths(kind.last) + "  " + payloads.join(" | "));
+      }
+    }
+    return lines.join("\n") + "\n";
+  }
+
+  function recordingJson() {
+    return {
+      plugin: VERSION,
+      written: new Date().toISOString(),
+      limitSeconds: stopAfter,
+      runs: recordedRuns().map(function (run) {
+        const list = function (entries) {
+          return entries.map(function (entry) {
+            return {
+              t: (entry.at - run.startedAt) / 1000,
+              dir: entry.dir,
+              hex: entry.hex,
+              raw: entry.raw || undefined
+            };
+          });
+        };
+        return {
+          number: run.number,
+          started: new Date(run.startedAt).toISOString(),
+          by: run.by,
+          mock: run.mock,
+          grind: run.grind,
+          rpm: run.rpm,
+          limitSeconds: run.limit,
+          ended: run.ended,
+          seconds: run.ended ? (run.endedAt - run.startedAt) / 1000 : null,
+          frames: list(run.frames),
+          leftOut: run.dropped,
+          lastFrames: list(run.tail),
+          summary: run.summary
+        };
+      })
+    };
+  }
+
+  function handleRecording(request) {
+    if (request.method !== "GET") return jsonResponse(405, { error: "GET required" });
+    if ((request.query || {}).format === "json") return jsonResponse(200, recordingJson());
+    return {
+      status: 200,
+      headers: { "Content-Type": "text/plain; charset=utf-8" },
+      body: recordingText()
+    };
+  }
 
   function storageRead(key) {
     if (typeof host.storage !== "function") return Promise.resolve(null);
@@ -192,7 +459,8 @@ function createPlugin(host) {
   // `finished` is why the last run ended, until the next one starts: "done"
   // (the grinder was grinding and stopped without being told to, as it does
   // when the beans run out), "empty" (the same, and it reported an empty
-  // hopper), or "stopped" (a STOP was sent, or it never got to grinding).
+  // hopper), "stopped" (a STOP was sent, or it never got to grinding), or
+  // "limit" (the plugin stopped it because it passed the time limit).
   const live = {
     connected: false,
     phase: "idle",
@@ -387,7 +655,7 @@ function createPlugin(host) {
 
   // The `ui` page the header button opens: an overlay over the dashboard
   // (`embed=1&theme=…`), or a page with `returnTo`. It drives the plugin's own
-  // endpoints (`state`, `set-grind`, `rpm`, `start`, `stop`, `mock`) rather than
+  // endpoints (`state`, `set-grind`, `rpm`, `start`, `stop`, `mock`, `recording`) rather than
   // Decaid's grinder REST, so it also works with the mock grinder; its Connect
   // button drives Decaid's device lifecycle. Start sends the grind and rpm
   // shown on the page and answers once the grinder reports movement.
@@ -416,6 +684,9 @@ function createPlugin(host) {
       "button.ghost{flex:0 0 auto;background:transparent;color:var(--muted);border:1px solid var(--line)}" +
       "button:disabled{opacity:.5}" +
       "#note{color:var(--muted);font-size:.85rem}" +
+      "textarea{display:block;width:100%;height:11rem;box-sizing:border-box;margin-top:.8rem;padding:.5rem;" +
+      "font:12px/1.35 ui-monospace,Menlo,Consolas,monospace;white-space:pre;overflow:auto;resize:none;" +
+      "color:var(--text);background:var(--field);border:1px solid var(--line);border-radius:8px}" +
       "</style></head><body><div id=\"card\"><h1>xBloom grinder</h1>" +
       "<p id=\"state\">Loading\u2026</p>" +
       "<label for=\"grind\">Grind (" + GRIND_MIN + "\u2013" + GRIND_MAX + ")</label>" +
@@ -425,8 +696,11 @@ function createPlugin(host) {
       "<div class=\"row\"><button id=\"start\">Start grinding</button>" +
       "<button id=\"stop\" class=\"ghost\">Stop</button></div>" +
       "<div class=\"row\"><button id=\"connect\" class=\"ghost\">Connect</button>" +
-      "<button id=\"mock\" class=\"ghost\" hidden>Mock off</button></div>" +
+      "<button id=\"mock\" class=\"ghost\" hidden>Mock off</button>" +
+      "<button id=\"log\" class=\"ghost\">Run log</button></div>" +
       "<div class=\"row\"><button id=\"close\" class=\"ghost\">Close</button><span id=\"note\"></span></div>" +
+      "<div id=\"logbox\" hidden><textarea id=\"logtext\" readonly></textarea>" +
+      "<div class=\"row\"><button id=\"copy\" class=\"ghost\">Copy the log</button></div></div>" +
       "</div><script>" +
       "(function(){" +
       "var view=null;var starting=false;var watching=false;" +
@@ -452,10 +726,21 @@ function createPlugin(host) {
       "$('stop').disabled=!(view&&view.connected);" +
       "$('mock').hidden=!(view&&view.mockAvailable);" +
       "$('mock').textContent=(view&&view.mock)?'Mock on':'Mock off';}" +
+      // How the last run ended, in the page's words.
+      "function ending(body){var how=body&&body.finished;" +
+      "if(how==='done')return 'Grinding done';" +
+      "if(how==='empty')return 'Grinding done \u00b7 hopper empty';" +
+      "if(how==='stopped')return 'Stopped';" +
+      "if(how==='limit')return 'Stopped after '+body.stopAfter+' s \u00b7 check the hopper';" +
+      "return '';}" +
+      // A run already going when the page opens (started with the knob, say)
+      // is followed too, and a run the time limit stopped is still reported.
       "function load(){return fetch('state').then(function(response){" +
       "return response.ok?response.json():null;}).then(function(body){" +
       "if(!body){view=null;paint();return;}" +
       "view=body;$('grind').value=body.setting;$('rpm').value=body.rpm;paint();" +
+      "if(body.connected&&body.state!=='idle')watch();" +
+      "else if(body.finished==='limit')note(ending(body));" +
       "}).catch(function(){view=null;paint();});}" +
       // While the grinder runs, re-read the state so the page shows it stop,
       // and says how the run ended. Only the status line and the note are
@@ -464,10 +749,7 @@ function createPlugin(host) {
       "fetch('state').then(function(response){return response.ok?response.json():null;})" +
       ".then(function(body){if(body){view=body;paint();}" +
       "if(body&&body.connected&&body.state!=='idle'){setTimeout(tick,1000);}" +
-      "else{watching=false;" +
-      "if(body&&body.finished==='done')note('Grinding done');" +
-      "else if(body&&body.finished==='empty')note('Grinding done \u00b7 hopper empty');" +
-      "else if(body&&body.finished==='stopped')note('Stopped');}" +
+      "else{watching=false;var text=ending(body);if(text)note(text);}" +
       "}).catch(function(){watching=false;});})();}" +
       // Start sends the values on the page with the request, so what is shown
       // is what is ground. The answer arrives once the grinder has moved, which
@@ -493,6 +775,22 @@ function createPlugin(host) {
       "$('mock').addEventListener('click',function(){" +
       "api('mock',{on:!(view&&view.mock)}).then(load)" +
       ".catch(function(error){note(error.message||'Could not toggle the mock');});});" +
+      // The run log: what the grinder and the tablet said to each other during
+      // the last few runs, as text to copy.
+      "$('log').addEventListener('click',function(){var box=$('logbox');" +
+      "if(box.hidden===false){box.hidden=true;$('log').textContent='Run log';postSize();return;}" +
+      "fetch('recording').then(function(response){" +
+      "if(!response.ok)throw new Error('HTTP '+response.status);return response.text();})" +
+      ".then(function(text){$('logtext').value=text;box.hidden=false;" +
+      "$('log').textContent='Hide log';postSize();})" +
+      ".catch(function(error){note(error.message||'Could not read the run log');});});" +
+      "$('copy').addEventListener('click',function(){var area=$('logtext');" +
+      "function done(ok){note(ok?'Run log copied':'Select the text and copy it');}" +
+      "function byHand(){var ok=false;try{area.focus();area.select();" +
+      "ok=document.execCommand('copy');}catch(error){}done(ok);}" +
+      "var clip=window.navigator&&window.navigator.clipboard;" +
+      "if(clip&&clip.writeText){clip.writeText(area.value).then(function(){done(true);},byHand);}" +
+      "else{byHand();}});" +
       "$('close').addEventListener('click',function(){" +
       "if(embedded){post({type:'streamline:close'});return;}" +
       "var raw=params.get('returnTo');var target=null;" +
@@ -553,6 +851,8 @@ function createPlugin(host) {
       setting: String(live.grind),
       rpm: live.rpm,
       mock: mockOn,
+      // The time limit in seconds, 0 when it is off.
+      stopAfter: stopAfter,
       // Whether the control page shows its Mock button: with the plugin's
       // "Mock grinder" setting on, and while a mock is running so that it can
       // always be switched off.
@@ -911,6 +1211,8 @@ function createPlugin(host) {
 
   function retireState(state) {
     state.stopped = true;
+    clearLimit(state);
+    endRecording(state, "disconnected");
     dropWaiters(state);
     const index = openStates.indexOf(state);
     if (index >= 0) openStates.splice(index, 1);
@@ -960,9 +1262,11 @@ function createPlugin(host) {
 
   return {
     id: "xbloom-grinder.reaplugin",
+    version: VERSION,
 
     onLoad(settings) {
       mockSetting = !!(settings && settings.MockGrinder);
+      stopAfter = parseLimit(settings ? settings.StopAfterSeconds : undefined);
       driverFactory = {
         create(device) {
           const deviceId =
@@ -1027,6 +1331,7 @@ function createPlugin(host) {
           }
 
           function write(state, bytes) {
+            recordFrame(">", bytes);
             return state.session.gatt.writeWithoutResponse(
               SERVICE_UUID, WRITE_UUID, btoa(String.fromCharCode.apply(null, bytes)));
           }
@@ -1035,18 +1340,57 @@ function createPlugin(host) {
           // reject it, so fall back to `idle` once and remember.
           let busySupported = null;
 
+          // The time limit counts from when grinding begins. A run that is
+          // moving but never reports grinding is timed from its first movement.
+          function armLimit(state, ms, tries) {
+            clearLimit(state);
+            if (stopAfter <= 0) return;
+            state.limitTimer = setTimeout(function () {
+              state.limitTimer = null;
+              limitReached(state, tries);
+            }, ms);
+          }
+
+          function limitReached(state, tries) {
+            if (state.stopped || state.phase === "idle") return;
+            // A stop is on its way already: look again once it has had its turn.
+            if (state.stopping > 0) {
+              armLimit(state, T.limitRetry, tries);
+              return;
+            }
+            log("still running after " + stopAfter + " s - stopping it (try " + tries + ")");
+            stopRun(state, true).catch(function (error) {
+              log("time limit: " + ((error && error.message) || error));
+              if (state.stopped || state.phase === "idle") return;
+              if (tries < LIMIT_TRIES) armLimit(state, T.limitRetry, tries + 1);
+              else log("time limit: the grinder did not stop after " + tries + " tries");
+            });
+          }
+
           function setPhase(state, phase, finished) {
             if (state.phase === phase) return;
+            const wasIdle = state.phase === "idle";
             state.phase = phase;
-            if (phase === "grinding") state.ground = true;
+            if (wasIdle) {
+              // Movement nobody here asked for: started with the knob.
+              beginRecording(state, "grinder", lastGrind, lastRpm, isMock);
+              armLimit(state, stopAfter * T.second, 1);
+            }
+            if (phase === "grinding") {
+              if (!state.ground) armLimit(state, stopAfter * T.second, 1);
+              state.ground = true;
+            }
             let ended = null;
             if (phase === "idle") {
+              clearLimit(state);
               // The machine ends a run it finished by itself with the same
               // stop report a commanded STOP gets, so who stopped it decides.
-              ended = finished ||
-                (state.ground && !state.stopCommanded ? "done" : "stopped");
+              ended = finished || (state.limitStop ? "limit"
+                : state.ground && !state.stopCommanded ? "done" : "stopped");
               state.ground = false;
               state.stopCommanded = false;
+              state.limitStop = false;
+              endRecording(state, ended);
             }
             updateLive({ phase: phase, finished: ended });
             const attempt = phase === "busy" && busySupported === false ? "idle" : phase;
@@ -1063,6 +1407,7 @@ function createPlugin(host) {
           function onNotify(state, data) {
             if (state.stopped) return;
             const bytes = decodeBase64(data);
+            recordFrame("<", bytes, data);
             if (!bytes || bytes.length < 11 || bytes[0] !== 0x58) return;
             const cmd = bytes[3] | (bytes[4] << 8);
             const payload = bytes.slice(10, bytes.length - 2);
@@ -1159,7 +1504,9 @@ function createPlugin(host) {
             state.starting = true;
             state.stopRequested = false;
             state.stopCommanded = false;
+            state.limitStop = false;
             state.ground = false;
+            beginRecording(state, "tablet", grind, rpm, isMock);
             try {
               if (state.sleeping) await wake(state);
 
@@ -1194,8 +1541,59 @@ function createPlugin(host) {
               throw new Error(acked
                 ? "The grinder acknowledged START but did not start. Check the machine and try again."
                 : "The grinder did not answer START. Wake the machine or reconnect it, then try again.");
+            } catch (error) {
+              // A start that never became a run still ends its recording.
+              if (state.phase === "idle" && recorder.current && recorder.owner === state) {
+                const why = "the start failed: " + ((error && error.message) || error);
+                if (recorder.current.ended) recorder.current.ended = why;
+                else endRecording(state, why);
+              }
+              throw error;
             } finally {
               state.starting = false;
+            }
+          }
+
+          // STOP, sent until the machine reports the stop and stays stopped.
+          async function stopRun(state, byLimit) {
+            state.stopping += 1;
+            try {
+              // Cancels a start that is still waiting to send its START.
+              state.stopRequested = true;
+              if (state.phase !== "idle" || state.starting) state.stopCommanded = true;
+              if (state.phase === "idle") {
+                // Nothing reported running: send it once, best effort. During
+                // a start, look again in case the START had already landed.
+                await write(state, frameStop());
+                if (!state.starting) return;
+                await sleep(T.stopVerify);
+                if (state.stopped || state.phase === "idle") return;
+              }
+              for (let attempt = 1; attempt <= 2; attempt++) {
+                // Set again for each attempt: the first stop report clears it,
+                // and a run that started again is still one that was stopped.
+                state.stopCommanded = true;
+                if (byLimit) state.limitStop = true;
+                const stopped = waitFor(state, isStoppedFrame, T.stopWait);
+                await write(state, frameStop());
+                if (!(await stopped)) {
+                  log("STOP attempt " + attempt + ": no stop report");
+                  continue;
+                }
+                // A STOP that lands while the machine is still starting is
+                // acknowledged and then dropped, so check it stayed stopped.
+                await sleep(T.stopVerify);
+                if (state.stopped || state.phase === "idle") {
+                  log("grinder stopped");
+                  return;
+                }
+                log("grinder started again after STOP — sending it once more");
+              }
+              throw new Error(
+                "The grinder did not confirm the stop. Stop it with the knob on the machine."
+              );
+            } finally {
+              state.stopping -= 1;
             }
           }
 
@@ -1216,7 +1614,10 @@ function createPlugin(host) {
                 starting: false,
                 stopRequested: false,
                 stopCommanded: false,
-                ground: false
+                ground: false,
+                stopping: 0, // stops in flight
+                limitTimer: null,
+                limitStop: false // the time limit is what is stopping this run
               };
               if (active) retireState(active);
               active = state;
@@ -1284,40 +1685,7 @@ function createPlugin(host) {
             startWith: startWith,
 
             async stop() {
-              const state = requireActive();
-              // Cancels a start that is still waiting to send its START.
-              state.stopRequested = true;
-              if (state.phase !== "idle" || state.starting) state.stopCommanded = true;
-              if (state.phase === "idle") {
-                // Nothing reported running: send it once, best effort. During
-                // a start, look again in case the START had already landed.
-                await write(state, frameStop());
-                if (!state.starting) return;
-                await sleep(T.stopVerify);
-                if (state.stopped || state.phase === "idle") return;
-              }
-              for (let attempt = 1; attempt <= 2; attempt++) {
-                // Set again for each attempt: the first stop report clears it,
-                // and a run that started again is still one that was stopped.
-                state.stopCommanded = true;
-                const stopped = waitFor(state, isStoppedFrame, T.stopWait);
-                await write(state, frameStop());
-                if (!(await stopped)) {
-                  log("STOP attempt " + attempt + ": no stop report");
-                  continue;
-                }
-                // A STOP that lands while the machine is still starting is
-                // acknowledged and then dropped, so check it stayed stopped.
-                await sleep(T.stopVerify);
-                if (state.stopped || state.phase === "idle") {
-                  log("grinder stopped");
-                  return;
-                }
-                log("grinder started again after STOP — sending it once more");
-              }
-              throw new Error(
-                "The grinder did not confirm the stop. Stop it with the knob on the machine."
-              );
+              return stopRun(requireActive(), false);
             },
 
             async setGrindSetting(setting) {
@@ -1396,6 +1764,7 @@ function createPlugin(host) {
       if (request.endpoint === "start") return handleStart(request);
       if (request.endpoint === "stop") return handleStop(request);
       if (request.endpoint === "mock") return handleMock(request);
+      if (request.endpoint === "recording") return handleRecording(request);
       if (request.endpoint === "device-settings") return handleDeviceSettings(request);
       return jsonResponse(404, { error: "Unknown endpoint" });
     },
@@ -1437,6 +1806,8 @@ function createPlugin(host) {
         entry.resolve();
       }
       for (const state of openStates.slice()) retireState(state);
+      closeRecording();
+      recorder.pre.length = 0;
       activeInstances.clear();
       boundDriver = null;
     }
